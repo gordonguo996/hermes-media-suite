@@ -468,28 +468,20 @@ def _control_recheck_loop(layout, logger, stop_event, poller_slot,
             return
 
 
-def _integrity_gate(layout, logger) -> None:
-    """Re-hash the startup chain; log loudly but never block \u6293\u6570."""
+def _integrity_gate(layout, logger) -> dict:
+    """Full startup verification; never block collection, always report state.
+
+    1.2.228: the verdict is written to ``run/integrity-state.json`` (panel),
+    persistent publish holds are created on failure, and a Chinese notice is
+    placed on the Desktop.  A check fault is itself a failure, not a silent
+    "continue as if healthy".
+    """
     try:
-        from .integrity import verify_program
-        from .jsonio import write_json
-        from .paths import install_root
-        verdict = verify_program(install_root())
-        try:
-            write_json(Path(layout.run) / "integrity.json", verdict)
-        except OSError:
-            pass
-        if not verdict["ok"]:
-            from .logutil import audit
-            logger.error("integrity check FAILED: %s", verdict.get("reason"))
-            audit(layout.logs, "integrity_failed",
-                  modified=verdict.get("modified"),
-                  missing=verdict.get("missing"))
-        else:
-            logger.info("integrity check ok (%d files verified)",
-                        verdict.get("checked", 0))
+        from .integrity_guard import check_and_apply
+        return check_and_apply(layout, logger=logger, version=VERSION)
     except Exception as exc:                       # a check fault must not be fatal
         logger.error("integrity check error (continuing): %s", exc)
+        return {"ok": False, "checked": 0, "reason": str(exc)}
 
 
 def _run_agent(layout, logger, args) -> int:
@@ -507,7 +499,7 @@ def _run_agent(layout, logger, args) -> int:
     except Exception as exc:
         logger.error("interrupted-update recovery failed: %s", exc)
 
-    _integrity_gate(layout, logger)
+    integrity_state = _integrity_gate(layout, logger)
 
     outcome = guard.start_or_focus()
     if not outcome["started"]:
@@ -637,6 +629,26 @@ def _run_agent(layout, logger, args) -> int:
                    logger=logger)
     daemon.notify = tray.notify
     tray.start()
+    if not integrity_state.get("ok"):
+        try:
+            tray.notify("漫剧发布助手：程序文件不完整",
+                        "自动发布已暂停；请按桌面《安全软件白名单-漫剧发布助手.txt》"
+                        "处理后重新运行安装包修复。")
+        except Exception:
+            pass
+
+    # 1.2.228: re-check the FULL program tree periodically while resident.  The
+    # first check already ran above; this thread waits one interval first so a
+    # 350 MB tree is not re-hashed twice at every boot.
+    integrity_watcher = None
+    try:
+        from .integrity_guard import IntegrityWatcher, interval_from_settings
+        integrity_watcher = IntegrityWatcher(
+            layout, logger=logger, notify=tray.notify,
+            interval=interval_from_settings(settings), version=VERSION)
+        integrity_watcher.start()
+    except Exception as exc:
+        logger.error("integrity watcher startup failed: %s", exc)
 
     # 1.2.5: explicit readiness marker -> the launcher / panel do a real, timed
     # handshake instead of a blind sleep.  "ready" is TRUE only when the control
@@ -700,6 +712,8 @@ def _run_agent(layout, logger, args) -> int:
             update_loop.stop()
         _stop_agentpoll()
         _clear_ready_marker(layout, logger)
+        if integrity_watcher is not None:
+            integrity_watcher.stop()
         tray.stop()
         guard.release()
         raise SystemExit(EXIT_OK)
@@ -725,6 +739,8 @@ def _run_agent(layout, logger, args) -> int:
         if remote is not None:
             remote.stop()
         _clear_ready_marker(layout, logger)
+        if integrity_watcher is not None:
+            integrity_watcher.stop()
         tray.stop()
         guard.release()
         if normal_return or clean_shutdown_requested:

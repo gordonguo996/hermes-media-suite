@@ -551,6 +551,27 @@ class PublishHoldStore:
     def _save_locked(self):
         write_json(self.path, self.data)
 
+    def clear_integrity_holds(self, reason_code: str = "integrity_failed") -> list:
+        """Remove only the holds this agent created for a failed integrity check.
+
+        1.2.228: a repaired install must resume publishing without asking the
+        customer to clear a fault hold by hand.  Human/bot holds and every
+        other fault kind are untouched.
+        """
+        removed = []
+        with self.lock:
+            self.reload()
+            holds = self.data.setdefault("holds", {})
+            for channel_id, hold in list(holds.items()):
+                if (isinstance(hold, dict)
+                        and hold.get("reason_code") == reason_code
+                        and hold.get("source") == "agent"):
+                    removed.append(channel_id)
+                    del holds[channel_id]
+            if removed:
+                self._save_locked()
+        return removed
+
     def set_hold(self, channel_id: str, kind: str, evidence: dict,
                  *, reason: str = "", source: str = "agent",
                  reason_code: str | None = None, now=None) -> dict:

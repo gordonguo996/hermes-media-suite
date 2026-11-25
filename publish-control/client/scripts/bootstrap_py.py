@@ -1186,6 +1186,13 @@ def _task_target_from_xml(xml: str):
 # 1.2.227: everything is installed and healthy, only the licence/trial is missing.
 # The setup program treats this as a successful install and tells the customer to activate.
 EXIT_ACTIVATION_PENDING = 6
+# 1.2.228: the extracted program tree failed the full MANIFEST check.  The
+# setup program treats this like any other failure and rolls back.
+EXIT_INTEGRITY_FAILED = 7
+
+
+class IntegrityInstallError(RuntimeError):
+    """Raised after install-integrity.json has been written."""
 
 
 class Installer:
@@ -1203,6 +1210,8 @@ class Installer:
         self.log_path = self.data / "logs" / "install.log"
         self.lines: list[str] = []
         self.problems: list[str] = []
+        self.security_result: dict | None = None
+        self.integrity_ok: bool | None = None
         self.license_handover_ok: bool | None = None
         self.license_problem_reported = False
 
@@ -1737,6 +1746,9 @@ class Installer:
         env["PYTHONPATH"] = str(self.program / "agent")
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(self.program / "browsers")
         env["PYTHONIOENCODING"] = process_encoding()
+        # The program tree is SHA-256 checked; never let an import create an
+        # unlisted __pycache__ during install/self-test.
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
 
     # ---------- steps ----------
@@ -1751,6 +1763,23 @@ class Installer:
                 self.log("desktop materials folder ready: %s" % folder)
         except Exception as exc:  # never block install on a shortcut folder
             self.log("desktop materials folder skipped: %s" % exc)
+
+    def step_security_coexistence(self) -> None:
+        """Detect 360/Tencent/Huorong/Defender and leave actionable guidance.
+
+        Defender exclusions are written+read back only through its supported
+        PowerShell interface and only when elevated.  Other products have no
+        trustworthy CLI, so we never guess registry keys; the customer gets a
+        Desktop UTF-8-BOM notice with the exact paths and steps.
+        """
+        self.log("[1/6] security software coexistence check")
+        try:
+            from winport import security_coexist
+            self.security_result = security_coexist.run(
+                self.program, self.data, logger=self.log)
+        except Exception as exc:  # coexistence must never abort an install
+            self.log("WARNING: security coexistence check failed: %s: %s"
+                     % (type(exc).__name__, exc))
 
     def venv_base_runtime(self):
         """Return the base runtime recorded by ``.venv/pyvenv.cfg`` (or None)."""
@@ -1958,24 +1987,54 @@ class Installer:
         folder = desktop_dir()
         folder.mkdir(parents=True, exist_ok=True)
         target = self.launcher_path(folder)
-        # The launcher stays pure ASCII and uses WScript.Shell's window style 0
-        # so a desktop click never flashes a console.  It asks Windows for
-        # %LOCALAPPDATA% at run time and lets Python read the program directory
-        # from a UTF-8 data file instead of embedding that path in the VBS.
+        # 1.2.228: the launcher is written as UTF-16LE+BOM so it can speak
+        # Chinese directly.  It is the ONE entry that lives outside the program
+        # directory: if 360 empties that directory (the field failure), this
+        # file still opens a clear message instead of doing nothing.
         program_file = self.data / "run" / "program-path.txt"
         _write_verified_bytes(program_file, str(self.program).encode("utf-8"),
                               "program path")
         body = (
             "Option Explicit\r\n"
-            "Dim shell, fso, dataDir, pythonExe, command, rc, q\r\n"
+            "Dim shell, fso, dataDir, programFile, stream, program\r\n"
+            "Dim pythonExe, command, rc, q\r\n"
             'Set shell = CreateObject("WScript.Shell")\r\n'
             'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
             'dataDir = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%") & '
             '"\\HuolongAgent\\publish-worker"\r\n'
+            'programFile = dataDir & "\\run\\program-path.txt"\r\n'
+            'program = ""\r\n'
+            "If fso.FileExists(programFile) Then\r\n"
+            '  Set stream = CreateObject("ADODB.Stream")\r\n'
+            "  stream.Type = 2\r\n"
+            '  stream.Charset = "utf-8"\r\n'
+            "  stream.Open\r\n"
+            "  stream.LoadFromFile programFile\r\n"
+            "  program = stream.ReadText(-1)\r\n"
+            "  stream.Close\r\n"
+            '  program = Trim(Replace(Replace(program, vbCr, ""), vbLf, ""))\r\n'
+            "  If Len(program) > 0 Then\r\n"
+            "    If AscW(Left(program, 1)) = &HFEFF Then program = Mid(program, 2)\r\n"
+            "  End If\r\n"
+            "End If\r\n"
+            "If Len(program) = 0 Or Not fso.FileExists(program & \"\\run_panel.py\") Then\r\n"
+            "  WriteAlert program\r\n"
+            '  MsgBox "程序文件缺失，无法打开控制面板。" & vbCrLf & vbCrLf & _\r\n'
+            '    "原因：安装目录被安全软件隔离/清空，或程序未完整安装。" & vbCrLf & _\r\n'
+            '    "程序目录：" & program & vbCrLf & vbCrLf & _\r\n'
+            '    "请这样处理：" & vbCrLf & _\r\n'
+            '    "1. 不要手动删除或修改程序目录；" & vbCrLf & _\r\n'
+            '    "2. 打开桌面《安全软件白名单-漫剧发布助手.txt》，把程序目录和数据目录加入白名单；" & vbCrLf & _\r\n'
+            '    "3. 重新运行 setup-1.2.228.exe 修复安装；" & vbCrLf & _\r\n'
+            '    "4. 仍失败，把桌面 install-log.txt 发给服务商。", 16, "漫剧发布助手"\r\n'
+            "  WScript.Quit 7\r\n"
+            "End If\r\n"
             'pythonExe = dataDir & "\\.venv\\Scripts\\python.exe"\r\n'
             "If Not fso.FileExists(pythonExe) Then\r\n"
-            '  MsgBox "The assistant runtime is missing or incomplete. " & '
-            '"Reinstall required.", 16, "Manju Publish Assistant"\r\n'
+            "  WriteAlert program\r\n"
+            '  MsgBox "运行环境缺失，无法打开控制面板。" & vbCrLf & vbCrLf & _\r\n'
+            '    "请重新运行 setup-1.2.228.exe 修复安装。" & vbCrLf & _\r\n'
+            '    "程序目录：" & program, 16, "漫剧发布助手"\r\n'
             "  WScript.Quit 5\r\n"
             "End If\r\n"
             "q = Chr(34)\r\n"
@@ -1992,12 +2051,35 @@ class Installer:
             "sys.argv=[str(p/'run_panel.py')]; "
             "runpy.run_path(str(p/'run_panel.py'),run_name='__main__')\" & q\r\n"
             "rc = shell.Run(command, 0, True)\r\n"
+            "If rc <> 0 Then\r\n"
+            "  WriteAlert program\r\n"
+            '  MsgBox "控制面板未能启动（错误码 " & rc & "）。" & vbCrLf & vbCrLf & _\r\n'
+            '    "请重新运行 setup-1.2.228.exe 修复安装；仍失败请把桌面 install-log.txt 发给服务商。", 16, "漫剧发布助手"\r\n'
+            "End If\r\n"
             "WScript.Quit rc\r\n"
+            "\r\n"
+            "Sub WriteAlert(programPath)\r\n"
+            "  On Error Resume Next\r\n"
+            "  Dim alertPath, text, alertStream\r\n"
+            '  alertPath = shell.SpecialFolders("Desktop") & "\\漫剧发布助手-完整性告警.txt"\r\n'
+            '  text = "漫剧发布助手：程序文件完整性告警" & vbCrLf & vbCrLf & _\r\n'
+            '    "程序目录：" & programPath & vbCrLf & _\r\n'
+            '    "数据目录：" & dataDir & vbCrLf & vbCrLf & _\r\n'
+            '    "结论：无法启动控制面板，自动发布已暂停。" & vbCrLf & _\r\n'
+            '    "处理：1) 按桌面《安全软件白名单-漫剧发布助手.txt》把程序目录和数据目录加入白名单；" & vbCrLf & _\r\n'
+            '    "2) 重新运行 setup-1.2.228.exe 修复安装；" & vbCrLf & _\r\n'
+            '    "3) 仍失败，把本文件和桌面 install-log.txt 发给服务商。" & vbCrLf\r\n'
+            '  Set alertStream = CreateObject("ADODB.Stream")\r\n'
+            "  alertStream.Type = 2\r\n"
+            '  alertStream.Charset = "utf-8"\r\n'
+            "  alertStream.Open\r\n"
+            "  alertStream.WriteText text\r\n"
+            "  alertStream.SaveToFile alertPath, 2\r\n"
+            "  alertStream.Close\r\n"
+            "  On Error GoTo 0\r\n"
+            "End Sub\r\n"
         )
-        try:
-            payload = body.encode("ascii")
-        except UnicodeEncodeError as exc:
-            raise RuntimeError("desktop launcher is not ASCII: %s" % exc)
+        payload = b"\xff\xfe" + body.encode("utf-16-le")
         _install_start_paths(
             supervisor=self.program / "scripts" / "run-agent-task.vbs",
             target=target, payload=payload, autostart=self.step_autostart,
@@ -2451,8 +2533,10 @@ class Installer:
                 self.log("WARNING: self-check tool not written to %s: %s"
                          % (target_dir, exc))
 
-        # inside the product folder: %~dp0 keeps the path out of the file
-        _write(self.program, "%~dp0", "program")
+        # 1.2.228: never drop a generated .bat into the SHA-256-checked program
+        # tree (it would be an unlisted EXTRA).  Keep the data-area copy and the
+        # Desktop copy -- both survive a cleared program directory.
+        _write(self.data, _ascii_path(self.program), "data")
 
         # on the Desktop: needs an ASCII spelling of the install path
         desk = desktop_dir()
@@ -2559,6 +2643,61 @@ class Installer:
         if code != 0:
             self.log("WARNING: machine-code failed (exit %s)" % code)
 
+    def step_integrity_verify(self) -> None:
+        """Full SHA-256 check of the installed tree, before the agent starts.
+
+        The verdict is appended to install.log and written atomically to
+        ``logs/install-integrity.json``.  A failure raises so bootstrap exits
+        non-zero; setup.nsi then takes its rollback branch and never reports a
+        successful install.
+        """
+        from winport.integrity import (REMEDY_TEXT, clear_desktop_alert,
+                                       verify_program, write_desktop_alert)
+        self.log("[5/6] verifying every program file against MANIFEST.json")
+        verdict = verify_program(self.program, full=True)
+        self.integrity_ok = bool(verdict.get("ok"))
+        alert_path = ""
+        if not self.integrity_ok:
+            alert_path = write_desktop_alert(
+                verdict, program=self.program, data=self.data,
+                version=self.version) or ""
+        else:
+            clear_desktop_alert()
+        record = dict(verdict)
+        record.update({
+            "ok": self.integrity_ok,
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "version": self.version,
+            "install_log": str(self.log_path),
+            "desktop_alert": alert_path,
+        })
+        target = self.data / "logs" / "install-integrity.json"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(target.name + ".tmp")
+            with open(temp, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(record, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temp, target)
+        except OSError as exc:
+            self.log("FATAL: cannot write %s: %s" % (target, exc))
+            raise IntegrityInstallError(
+                "完整性结果文件写入失败：%s" % exc) from exc
+        if self.integrity_ok:
+            self.log("integrity ok: %d files verified; result=%s"
+                     % (record.get("checked", 0), target))
+            return
+        self.log("integrity FAILED: %s" % (record.get("reason") or "程序文件缺失或被改动"))
+        self.log("result file: %s" % target)
+        self.log(REMEDY_TEXT)
+        raise IntegrityInstallError(
+            "程序树完整性校验未通过（missing=%d modified=%d extra=%d）"
+            % (len(record.get("missing") or []),
+               len(record.get("modified") or []),
+               len(record.get("extra") or [])))
+
     def step_handover_check(self) -> None:
         """Final gate: listener image, version, port and supervisor must agree."""
         if os.name != "nt":
@@ -2570,6 +2709,7 @@ class Installer:
 
     def install(self) -> int:
         self.step_data_area()
+        self.step_security_coexistence()
         self.step_runtime_dlls()
         self.step_quiesce()
         self.step_purge_old_leftovers()
@@ -2585,6 +2725,7 @@ class Installer:
         self.step_cleanup_old_versions()
         self.step_launcher()
         self.step_machine_code()
+        self.step_integrity_verify()
         self.step_start_agent()
         self.step_selfcheck_tool()
         handover_ok = self.step_license_handover()
@@ -2623,6 +2764,8 @@ def main(argv=None) -> int:
         inst.log(failure)
         inst.flush_desktop_copy()
         print("Installation incomplete. Please send install-log.txt on your Desktop to support.")
+        if isinstance(exc, IntegrityInstallError):
+            return EXIT_INTEGRITY_FAILED
         return 5
     inst.flush_desktop_copy()
     if code == EXIT_ACTIVATION_PENDING:

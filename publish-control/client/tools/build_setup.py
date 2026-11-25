@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 def validate(payload):
     for rel in ('runtime/python.exe', 'wheels', 'browsers', 'bin/ffmpeg.exe',
                 'chrome-offline/ChromeStandaloneSetup64.exe', 'bootstrap.bat',
-                'MANIFEST.json', 'config/vendor_pubkey.hex'):
+                'run_panel.py', 'selftest.bat', 'MANIFEST.json',
+                'config/vendor_pubkey.hex'):
         if not (payload / rel).exists():
             raise ValueError('missing offline payload: ' + rel)
     version = (payload / 'VERSION').read_text(encoding='utf-8-sig').strip()
@@ -46,7 +47,13 @@ def stage(materials, payload):
     for name in ('agent', 'scripts', 'config', 'assets', 'vendor'):
         shutil.copytree(source / name, payload / name,
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'activation.json'))
-    for name in ('bootstrap.bat', 'VERSION', 'requirements.txt'):
+    # 1.2.228: the desktop launcher runs run_panel.py, and the customer-facing
+    # repair/import/self-check entries are root files.  They were missing from
+    # the 1.2.227 payload, so the icon could not open a panel even when the
+    # program tree was intact.
+    for name in ('bootstrap.bat', 'fix-blackscreen.bat', 'import-license.bat',
+                 'selftest.bat', 'show-machine-code.bat', 'run_panel.py',
+                 'VERSION', 'requirements.txt'):
         shutil.copyfile(source / name, payload / name)
     (payload / 'license').mkdir()
 

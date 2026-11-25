@@ -14,7 +14,9 @@ rem --- restore VC runtime DLLs before runtime\python.exe starts (they ship as *
 set "VCDLLS=vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll"
 for %%D in ("%HERE%runtime") do if exist "%%~D" for %%F in (%VCDLLS%) do if exist "%%~D\%%F.__rt" if not exist "%%~D\%%F" copy /y "%%~D\%%F.__rt" "%%~D\%%F" >nul 2>&1
 
-"%PY%" "%HERE%scripts\bootstrap_py.py" --program "%HERE%."
+rem Keep the SHA-256-checked program tree free of __pycache__.
+set "PYTHONDONTWRITEBYTECODE=1"
+"%PY%" -B "%HERE%scripts\bootstrap_py.py" --program "%HERE%."
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo.

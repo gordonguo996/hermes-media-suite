@@ -229,6 +229,36 @@ def publish_status(layout):
         return {"enabled": False, "error": "\u53d1\u5e03\u8bb0\u5f55\u65e0\u6cd5\u8bfb\u53d6\uff0c\u8bf7\u8054\u7cfb\u670d\u52a1\u5546\u6838\u67e5", "jobs": [], "holds": {}}
 
 
+def integrity_banner(layout):
+    """Customer-visible program-tree integrity status (1.2.228)."""
+    try:
+        from .integrity_guard import read_state
+        state = read_state(layout)
+    except Exception:
+        state = {}
+    if not state:
+        return {"ok": None, "level": "muted",
+                "text": "尚未完成完整性校验（下次启动会自动校验）",
+                "reason": "", "paused_publish": False}
+    if state.get("ok"):
+        return {"ok": True, "level": "ok",
+                "text": "程序文件完整（已校验 %s 个文件）" % state.get("checked", 0),
+                "reason": "", "paused_publish": False,
+                "checked_at": state.get("checked_at")}
+    return {
+        "ok": False, "level": "bad",
+        "text": "程序文件完整性校验未通过，自动发布已暂停",
+        "reason": state.get("reason") or "程序文件缺失或被改动",
+        "paused_publish": bool(state.get("paused_publish", True)),
+        "checked": state.get("checked", 0),
+        "missing": state.get("missing") or [],
+        "modified": state.get("modified") or [],
+        "extra": state.get("extra") or [],
+        "desktop_alert": state.get("desktop_alert") or "",
+        "checked_at": state.get("checked_at"),
+    }
+
+
 def build_state(layout, channels, *, envs=None, tcp=None, processes=None,
                 chrome_report=None) -> dict:
     from . import state_machine
@@ -275,6 +305,7 @@ def build_state(layout, channels, *, envs=None, tcp=None, processes=None,
             "environments": environments,
             "channels": rows,
             "update": __import__("winport.updater", fromlist=["update_banner"]).update_banner(layout),
+            "integrity": integrity_banner(layout),
             "counts": _counts([r for r in rows
                                if visible_envs is None
                                or r.get("env_id") in {e.env_id for e in visible_envs}]),
@@ -871,7 +902,28 @@ def render_html(state: dict) -> str:
                        '<div class="cad-head"><h2>程序更新</h2>'
                        f'<span class="cad-next"><span class="dot {update_class}"></span> '
                        f'{html.escape(str(update_view["text"]))}</span></div></section>')
-    cards = update_html + "".join(_env_card(card) for card in state.get("environments", []))
+    integrity_view = state.get("integrity") or {}
+    integrity_html = ""
+    if integrity_view.get("text"):
+        integrity_class = {"ok": "st-ok", "warn": "st-warn", "bad": "st-bad"}.get(
+            integrity_view.get("level"), "st-muted")
+        details = []
+        if integrity_view.get("reason"):
+            details.append(str(integrity_view.get("reason")))
+        if integrity_view.get("ok") is False:
+            details.append(
+                "处置：先不要继续发布；按桌面《安全软件白名单-漫剧发布助手.txt》"
+                "把程序目录和数据目录加入白名单，再重新运行 setup-1.2.228.exe 修复。"
+                "仍失败请把 install-log.txt 和 logs/install-integrity.json 发给服务商。")
+        integrity_html = (
+            '<section class="cadence" style="padding:12px 16px">'
+            '<div class="cad-head"><h2>程序完整性</h2>'
+            f'<span class="cad-next"><span class="dot {integrity_class}"></span> '
+            f'{html.escape(str(integrity_view.get("text")))}</span></div>'
+            + "".join('<p>' + html.escape(item) + '</p>' for item in details)
+            + '</section>')
+    cards = integrity_html + update_html + "".join(
+        _env_card(card) for card in state.get("environments", []))
     cadence_html = _cadence_section(state.get("cadence"))
     cadence_html += _topics_section(state.get("cadence"),
                                     state.get("publish_status"))

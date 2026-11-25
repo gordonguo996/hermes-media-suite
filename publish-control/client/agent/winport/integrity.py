@@ -1,4 +1,4 @@
-"""Startup-chain integrity check (GPT review 1.2.4 item 5).
+"""Program-tree integrity check (GPT review 1.2.4 item 5; full-tree 1.2.228).
 
 The delivered package ships ``MANIFEST.json`` (per-file SHA-256).  At startup the
 agent re-hashes its OWN code / scripts / config against that manifest, so a
@@ -7,6 +7,13 @@ tamper event instead of being loaded silently.
 
 Capability boundary (documented, deliberately honest): an OFFLINE client cannot
 stop a user who has full local control from editing files AND the manifest.
+1.2.228 (field failure: a 360-protected machine ended up with only
+``uninstall.exe`` inside the install folder): the installer and the resident
+agent now verify the WHOLE program tree, not just the startup chain.  The
+installer refuses to report success (and NSIS rolls back) when a shipped file is
+missing or modified; the agent repeats the check periodically so a later
+deletion/tamper pauses new publishing and raises a Chinese desktop notice.
+
 This check raises the cost of a casual swap and gives the operator evidence; it
 is NOT a substitute for the server-side licence being the final authority.
 """
@@ -14,11 +21,14 @@ is NOT a substitute for the server-side licence being the final authority.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
-from .hashing import sha256_file
+from .hashing import cache_source_rel, sha256_file
 
-#: path prefixes that make up the "startup chain" we can cheaply re-hash.
+#: path prefixes that make up the legacy "startup chain" subset.  The default
+#: check is now FULL (every manifest entry); these scopes remain for callers
+#: that explicitly ask for the cheap startup-only check.
 DEFAULT_SCOPES = ("agent/", "scripts/", "config/", "assets/", "tools/", "tests/")
 #: 1.2.213: these two files are written by the client itself AFTER install --
 #: ``activation.json`` by the panel auto-activation (activation.py) and
@@ -36,6 +46,30 @@ RUNTIME_STATE_FILES = frozenset((
 ROOT_FILES = ("bootstrap.bat", "show-machine-code.bat", "import-license.bat",
               "selftest.bat", "requirements.txt")
 
+#: files produced by build_bundle.py itself; they are the index, not payload.
+IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt"))
+
+#: ``bootstrap_py.step_runtime_dlls`` restores these two files from a shipped
+#: ``*.dll.__rt`` immediately before runtime/python.exe starts (360 blocks the
+#: original names during unzip).  They cannot be listed under their final name
+#: in MANIFEST.json because they do not exist at build time.  They are allowed
+#: ONLY when their bytes equal the manifest-tracked ``.__rt`` source -- not as
+#: a blanket path exemption.
+DERIVED_RUNTIME_FILES = {
+    "runtime/vcruntime140.dll": "runtime/vcruntime140.dll.__rt",
+    "runtime/vcruntime140_1.dll": "runtime/vcruntime140_1.dll.__rt",
+}
+
+DESKTOP_ALERT_NAME = "漫剧发布助手-完整性告警.txt"
+
+#: one shared customer-facing remedy, used by the panel, desktop notice and log.
+REMEDY_TEXT = (
+    "处置办法：1) 先不要继续发布；2) 把程序目录和数据目录加入安全软件白名单"
+    "（桌面上的《安全软件白名单-漫剧发布助手.txt》有逐步说明，可直接截图）；"
+    "3) 重新运行 setup-1.2.228.exe 修复安装（不需要先手动删除任何文件）；"
+    "4) 若仍失败，把桌面 install-log.txt 和 logs/install-integrity.json 发给服务商。"
+)
+
 
 def _is_runtime_state(rel: str) -> bool:
     """True only for the two client-written state files under config/."""
@@ -48,9 +82,21 @@ def _in_scope(rel: str, scopes) -> bool:
     return any(rel.startswith(prefix) for prefix in scopes)
 
 
+def _short_list(items, limit=12) -> str:
+    values = [str(item) for item in items]
+    if len(values) <= limit:
+        return "、".join(values)
+    return "、".join(values[:limit]) + " …（另有 %d 项）" % (len(values) - limit)
+
+
 def verify_program(program, *, manifest_name="MANIFEST.json",
-                   scopes=DEFAULT_SCOPES) -> dict:
-    """Re-hash the startup chain against MANIFEST.json.  Never raises.
+                   scopes=DEFAULT_SCOPES, full=True) -> dict:
+    """Re-hash the program tree against MANIFEST.json.  Never raises.
+
+    ``full=True`` (default since 1.2.228) checks EVERY manifest entry plus
+    manifest-external files anywhere in the tree.  ``full=False`` keeps the
+    historical startup-chain-only behaviour for callers that explicitly want a
+    cheap check.
 
     1.2.5 (GPT review item 5): this is STRICT about the product tree --
       * an empty / malformed manifest is a FAILURE, not "0 files, all fine";
@@ -62,8 +108,10 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
     """
     program = Path(program)
     manifest_path = program / manifest_name
-    verdict = {"ok": False, "checked": 0, "modified": [], "missing": [],
-               "extra": [], "manifest": str(manifest_path), "reason": ""}
+    verdict = {"ok": False, "mode": "full" if full else "startup",
+               "checked": 0, "modified": [], "missing": [], "extra": [],
+               "derived": [], "manifest": str(manifest_path),
+               "program": str(program), "reason": ""}
     if not manifest_path.exists():
         verdict["reason"] = "MANIFEST.json not found in the program folder"
         return verdict
@@ -84,7 +132,7 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
     known = set(files)
     checked = 0
     for rel in sorted(files):
-        if not _in_scope(rel, scopes):
+        if not full and not _in_scope(rel, scopes):
             continue
         checked += 1
         target = program / rel
@@ -96,18 +144,41 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
                 verdict["modified"].append(rel)
         except OSError as exc:
             verdict["modified"].append(f"{rel} (unreadable: {exc})")
+
+    # The two VC-runtime files restored from ``*.dll.__rt`` are validated against
+    # their shipped source entry, never blindly trusted.
+    for rel, source_rel in DERIVED_RUNTIME_FILES.items():
+        source_info = files.get(source_rel)
+        if not source_info:
+            continue
+        target = program / rel
+        if not target.exists():
+            verdict["missing"].append(rel)
+            continue
+        checked += 1
+        try:
+            if sha256_file(target) == (source_info or {}).get("sha256"):
+                verdict["derived"].append(rel)
+            else:
+                verdict["modified"].append(
+                    f"{rel} (derived runtime file != {source_rel})")
+        except OSError as exc:
+            verdict["modified"].append(f"{rel} (unreadable: {exc})")
     verdict["checked"] = checked
 
     for path in sorted(program.rglob("*")):
         if not path.is_file():
             continue
         rel = path.relative_to(program).as_posix()
-        if not _in_scope(rel, scopes) or rel in known:
+        if rel in known or rel in IGNORED_ROOT_FILES or rel in DERIVED_RUNTIME_FILES:
             continue
-        # 1.2.35: a bytecode cache is produced by this machine itself and can
-        # never stand in for a modified/missing source file (those are still
-        # hashed above), so it must not turn a healthy install into a RED gate.
-        if "__pycache__/" in rel and rel.endswith(".pyc"):
+        if not full and not _in_scope(rel, scopes):
+            continue
+        # 1.2.35 / 1.2.228: a bytecode cache is produced by this machine itself
+        # and can never stand in for a modified/missing source file (those are
+        # still hashed above).  Only a .pyc whose .py source is manifest-tracked
+        # is ignorable; a rogue cache with no source stays an EXTRA.
+        if cache_source_rel(rel, known) is not None:
             continue
         # 1.2.213: the two client-written state files are not launch chain.
         if _is_runtime_state(rel):
@@ -120,9 +191,84 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
     verdict["ok"] = not (verdict["modified"] or verdict["missing"]
                          or verdict["extra"])
     if not verdict["ok"]:
+        parts = []
+        if verdict["modified"]:
+            parts.append("被改动 " + _short_list(verdict["modified"]))
+        if verdict["missing"]:
+            parts.append("缺失 " + _short_list(verdict["missing"]))
+        if verdict["extra"]:
+            parts.append("清单外文件 " + _short_list(verdict["extra"]))
         verdict["reason"] = (
-            f"启动链完整性校验失败：{len(verdict['modified'])} 个文件被改动、"
-            f"{len(verdict['missing'])} 个缺失、{len(verdict['extra'])} 个清单外文件"
-            f"（共校验 {checked} 个）。程序仍会抓数，但新增发布被暂停；"
-            "请联系服务商重新安装。")
+            "程序树完整性校验失败：%d 个文件被改动、%d 个缺失、%d 个清单外文件"
+            "（共校验 %d 个）。%s%s"
+            % (len(verdict["modified"]), len(verdict["missing"]),
+               len(verdict["extra"]), checked, "；".join(parts) + "。" if parts else "",
+               REMEDY_TEXT))
+    else:
+        verdict["reason"] = ""
+        verdict["summary"] = "程序树完整性校验通过：共校验 %d 个文件。" % checked
     return verdict
+
+
+def desktop_alert_path(desktop=None) -> Path:
+    """Path of the customer-visible integrity notice (outside the program dir)."""
+    if desktop is None:
+        try:
+            from .desktop import desktop_dir
+            desktop = desktop_dir()
+        except Exception:
+            desktop = Path.home() / "Desktop"
+    return Path(desktop) / DESKTOP_ALERT_NAME
+
+
+def alert_text(verdict: dict, *, program, data=None, version="") -> str:
+    """Chinese, screenshot-friendly notice for the Desktop."""
+    lines = [
+        "漫剧发布助手：程序文件完整性告警",
+        "=" * 40,
+        "时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        "版本：%s" % (version or "未知"),
+        "程序目录：%s" % program,
+    ]
+    if data is not None:
+        lines.append("数据目录：%s" % data)
+    lines += [
+        "",
+        "结论：校验未通过，自动发布已暂停（抓数和历史数据不受影响）。",
+        "原因：%s" % (verdict.get("reason") or "程序文件缺失或被改动"),
+        "",
+        "被改动：%s" % (_short_list(verdict.get("modified") or [], 20) or "无"),
+        "缺失：%s" % (_short_list(verdict.get("missing") or [], 20) or "无"),
+        "清单外文件：%s" % (_short_list(verdict.get("extra") or [], 20) or "无"),
+        "",
+        "请按下面步骤处理（可把本文件截图发给服务商）：",
+        "1. 先不要继续发布，也不要手动删除或修改程序目录里的文件。",
+        "2. 打开桌面《安全软件白名单-漫剧发布助手.txt》，按其中步骤把",
+        "   程序目录和数据目录加入 360 / 腾讯管家 / 火绒 / Defender 白名单。",
+        "3. 重新运行 setup-1.2.228.exe 修复安装；安装程序会重新校验全部文件。",
+        "4. 若仍失败，把桌面 install-log.txt 和",
+        "   数据目录\\logs\\install-integrity.json 发给服务商。",
+        "",
+        "说明：本提示由桌面启动入口/后台守护写入，程序目录被清空时仍会保留。",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
+def write_desktop_alert(verdict: dict, *, program, data=None, version="",
+                        desktop=None) -> str | None:
+    """Write the UTF-8-BOM desktop notice; never raises."""
+    target = desktop_alert_path(desktop)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(alert_text(verdict, program=program, data=data,
+                                     version=version), encoding="utf-8-sig")
+        return str(target)
+    except OSError:
+        return None
+
+
+def clear_desktop_alert(desktop=None) -> None:
+    try:
+        desktop_alert_path(desktop).unlink(missing_ok=True)
+    except OSError:
+        pass

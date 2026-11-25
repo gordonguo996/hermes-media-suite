@@ -55,6 +55,7 @@ Section
   IfErrors extract_failed
 
   DetailPrint "正在完成安装与自动授权，请查看安装窗口。"
+  DetailPrint "安装完成后会按 MANIFEST 逐个校验程序文件，校验失败会自动回滚。"
   IfSilent run_silent
   ExecWait '"$SYSDIR\cmd.exe" /d /c ""$INSTDIR\bootstrap.bat""' $0
   Goto ran
@@ -63,6 +64,14 @@ run_silent:
 ran:
   IfErrors launch_failed
   StrCpy $R9 0
+  ; 1.2.228: bootstrap writes logs/install-integrity.json only after a full
+  ; SHA-256 pass.  "exit 0 but no result file" is NOT a successful install.
+  ${If} $0 == 0
+    ${IfNot} ${FileExists} "$LOCALAPPDATA\HuolongAgent\publish-worker\logs\install-integrity.json"
+      DetailPrint "完整性结果文件缺失，按安装失败处理。"
+      StrCpy $0 7
+    ${EndIf}
+  ${EndIf}
   IntCmp $0 0 ok
   IntCmp $0 6 pending failed failed
 
@@ -94,7 +103,7 @@ launch_failed:
   MessageBox MB_OK|MB_ICONSTOP "无法启动安装窗口（系统错误 $1）。程序：$SYSDIR\cmd.exe；入口：$INSTDIR\bootstrap.bat。请联系服务商。" /SD IDOK
   Goto rollback
 failed:
-  MessageBox MB_OK|MB_ICONSTOP "安装未完成（错误码 $0）。请保留安装窗口中的原因并联系服务商。日志位于 $LOCALAPPDATA\HuolongAgent\publish-worker\logs\install.log。" /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "安装未完成（错误码 $0）。若为 7，表示程序文件完整性校验未通过，安装已回滚。请把桌面安全软件白名单说明、install-log.txt 和 logs\install-integrity.json 发给服务商。日志位于 $LOCALAPPDATA\HuolongAgent\publish-worker\logs\install.log。" /SD IDOK
 rollback:
   ; 新装失败：把旧版本放回去，客户不会因为一次失败的升级丢掉能用的版本。
   RMDir /r "$INSTDIR"

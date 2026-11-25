@@ -68,7 +68,10 @@ def build_manifest(program: Path, version: str) -> dict:
     for path in sorted(program.rglob("*")):
         if not path.is_file() or "__pycache__" in path.parts:
             continue
-        if path.name == "MANIFEST.json" or path.name == "fake_agent.py":
+        # The drill's fake agent is a real file in this simulated program tree;
+        # 1.2.228's full-tree check must see it in the manifest (only the index
+        # files themselves are excluded).
+        if path.name == "MANIFEST.json":
             continue
         rel = path.relative_to(program).as_posix()
         files[rel] = {"sha256": updater.sha256_file(path), "bytes": path.stat().st_size}

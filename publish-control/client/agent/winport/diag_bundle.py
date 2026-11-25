@@ -28,7 +28,8 @@ KEEP_BUNDLES = 5
 #: relative to the data area; only these are ever read.
 LOG_GLOBS = ("logs/*.log", "logs/*.log.*", "logs/*.jsonl", "logs/*.jsonl.1", "logs/*.txt")
 RUN_FILES = ("run/publish_hold_audit.jsonl", "run/auto_unblock.log", "run/publish_holds.json",
-             "run/license-clock.json", "run/program-path.txt")
+             "run/license-clock.json", "run/program-path.txt",
+             "run/integrity-state.json", "run/integrity.json")
 CONFIG_FILES = ("config/settings.json", "config/channels.json", "config/accounts.json",
                 "config/environments.json", "config/update.json")
 
