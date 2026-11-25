@@ -286,18 +286,25 @@ def supervisor_processes():
     for proc in iterator:
         try:
             name = str(proc.name() or "").lower()
-            if not name:
-                raise RuntimeError("process name unreadable")
-            if name not in ("wscript.exe", "cscript.exe"):
-                continue
-            info = {"pid": proc.pid, "cmdline": proc.cmdline()}
-            if not info.get("cmdline"):
-                raise RuntimeError("script process command line unreadable")
-            argv = [str(item) for item in info["cmdline"]]
+        except psutil.Error:
+            # Protected processes (system idle, security software under its own
+            # protection) refuse to report a name.  A single unreadable entry
+            # must never keep the customer's panel closed.
+            continue
+        if not name:
+            continue
+        if name not in ("wscript.exe", "cscript.exe"):
+            continue
+        try:
+            cmdline = list(proc.cmdline() or [])
+        except psutil.Error:
+            continue
+        try:
+            argv = [str(item) for item in cmdline]
             scripts = [item for item in argv
                        if item.lower().endswith("run-agent-task.vbs")]
             if scripts:
-                found.append((int(info.get("pid") or 0), scripts[0]))
+                found.append((int(proc.pid or 0), scripts[0]))
         except psutil.NoSuchProcess:
             continue
     return found
