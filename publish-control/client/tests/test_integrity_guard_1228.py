@@ -132,3 +132,39 @@ def test_installer_and_launcher_wire_the_full_check():
     assert "install-integrity.json" in nsi and "StrCpy $0 7" in nsi
     assert b"-B" in bat and b"PYTHONDONTWRITEBYTECODE" in bat
     assert "run_panel.py" in build and "selftest.bat" in build
+
+
+def test_self_binding_uses_canonical_zeroed_hash(tmp_path):
+    """A full-tree check must use build_bundle's canonical binding digest.
+
+    Regression: hashing PACKAGE_BINDING.json raw would report every packaged
+    install as modified, so the installer would roll back forever.
+    """
+    prog = _make_program(tmp_path)
+    binding = {"schema_version": "1.0",
+               "snapshot_manifest_sha256": "a" * 64,
+               "version": "1.2.228"}
+    target = prog / "PACKAGE_BINDING.json"
+    target.write_text(json.dumps(binding, ensure_ascii=True, indent=2,
+                                 sort_keys=True) + "\n", encoding="utf-8")
+    zeroed = dict(binding)
+    zeroed["snapshot_manifest_sha256"] = "0" * 64
+    canonical = (json.dumps(zeroed, ensure_ascii=True, indent=2,
+                            sort_keys=True) + "\n").encode("utf-8")
+    manifest = json.loads((prog / "MANIFEST.json").read_text(encoding="utf-8"))
+    manifest["files"]["PACKAGE_BINDING.json"] = {
+        "sha256": hashlib.sha256(canonical).hexdigest(),
+        "bytes": target.stat().st_size, "self_binding": True}
+    (prog / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert integrity.verify_program(prog)["ok"] is True
+    binding["snapshot_manifest_sha256"] = "b" * 64
+    target.write_text(json.dumps(binding, ensure_ascii=True, indent=2,
+                                 sort_keys=True) + "\n", encoding="utf-8")
+    assert integrity.verify_program(prog)["ok"] is True
+    binding["version"] = "9.9.9"
+    target.write_text(json.dumps(binding, ensure_ascii=True, indent=2,
+                                 sort_keys=True) + "\n", encoding="utf-8")
+    verdict = integrity.verify_program(prog)
+    assert verdict["ok"] is False
+    assert "PACKAGE_BINDING.json" in verdict["modified"]

@@ -24,7 +24,7 @@ import json
 import time
 from pathlib import Path
 
-from .hashing import cache_source_rel, sha256_file
+from .hashing import cache_source_rel, sha256_bytes, sha256_file
 
 #: path prefixes that make up the legacy "startup chain" subset.  The default
 #: check is now FULL (every manifest entry); these scopes remain for callers
@@ -48,6 +48,13 @@ ROOT_FILES = ("bootstrap.bat", "show-machine-code.bat", "import-license.bat",
 
 #: files produced by build_bundle.py itself; they are the index, not payload.
 IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt"))
+
+#: build_bundle.py records the package binding in its canonical form with this
+#: field zeroed, so the binding can name the manifest that names the binding.
+#: A raw sha256 of the finished file would never equal that manifest entry.
+SELF_BINDING_REL = "PACKAGE_BINDING.json"
+SELF_BINDING_FIELD = "snapshot_manifest_sha256"
+ZERO_SHA256 = "0" * 64
 
 #: ``bootstrap_py.step_runtime_dlls`` restores these two files from a shipped
 #: ``*.dll.__rt`` immediately before runtime/python.exe starts (360 blocks the
@@ -74,6 +81,24 @@ REMEDY_TEXT = (
 def _is_runtime_state(rel: str) -> bool:
     """True only for the two client-written state files under config/."""
     return rel in RUNTIME_STATE_FILES
+
+
+def _self_binding_digest(path: Path) -> str:
+    """Hash PACKAGE_BINDING.json exactly as build_bundle.py records it."""
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or SELF_BINDING_FIELD not in data:
+        raise ValueError("self-binding file lacks " + SELF_BINDING_FIELD)
+    data[SELF_BINDING_FIELD] = ZERO_SHA256
+    canonical = (json.dumps(data, ensure_ascii=True, indent=2, sort_keys=True)
+                 + "\n").encode("utf-8")
+    return sha256_bytes(canonical)
+
+
+def _entry_digest(path: Path, info: dict) -> str:
+    """Manifest digest for one real file (canonical for the self-binding)."""
+    if info.get("self_binding"):
+        return _self_binding_digest(path)
+    return sha256_file(path)
 
 
 def _in_scope(rel: str, scopes) -> bool:
@@ -140,10 +165,12 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
             verdict["missing"].append(rel)
             continue
         try:
-            if sha256_file(target) != (files[rel] or {}).get("sha256"):
+            if _entry_digest(target, files[rel] or {}) != (files[rel] or {}).get("sha256"):
                 verdict["modified"].append(rel)
         except OSError as exc:
             verdict["modified"].append(f"{rel} (unreadable: {exc})")
+        except (ValueError, KeyError) as exc:
+            verdict["modified"].append(f"{rel} (invalid self-binding: {exc})")
 
     # The two VC-runtime files restored from ``*.dll.__rt`` are validated against
     # their shipped source entry, never blindly trusted.
