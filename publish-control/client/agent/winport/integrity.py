@@ -47,7 +47,12 @@ ROOT_FILES = ("bootstrap.bat", "show-machine-code.bat", "import-license.bat",
               "selftest.bat", "requirements.txt")
 
 #: files produced by build_bundle.py itself; they are the index, not payload.
-IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt"))
+# 1.2.230: the installer writes ``uninstall.exe`` and the installer writes
+# ``selfcheck.bat`` into the program directory; neither exists at build
+# time, so the full-tree check used to call them "清单外文件" and pause
+# publishing on a perfectly healthy install.
+IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt",
+                                "uninstall.exe", "selfcheck.bat"))
 
 #: build_bundle.py records the package binding in its canonical form with this
 #: field zeroed, so the binding can name the manifest that names the binding.
