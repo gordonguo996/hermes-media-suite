@@ -65,3 +65,41 @@ def test_extra_outside_vendor_tree_is_still_fatal(tmp_path):
 
     assert verdict["ok"] is False, verdict
     assert "agent/evil.py" in verdict["extra"]
+
+
+def test_version_label_tolerates_trailing_newline(tmp_path):
+    """1.2.232: installer writes '1.2.231', updater writes '1.2.231\\n'."""
+    prog = _make_program(tmp_path)
+    (prog / "VERSION").write_text("1.2.231\n", encoding="utf-8")
+    files = json.loads((prog / "MANIFEST.json").read_text(encoding="utf-8"))
+    files["files"]["VERSION"] = {"sha256": "deadbeef"}
+    (prog / "MANIFEST.json").write_text(json.dumps(files), encoding="utf-8")
+
+    verdict = integrity.verify_program(prog, full=True)
+
+    assert verdict["ok"] is True, verdict
+
+
+def test_version_label_still_catches_wrong_version(tmp_path):
+    prog = _make_program(tmp_path)
+    (prog / "VERSION").write_text("1.2.199\n", encoding="utf-8")
+    files = json.loads((prog / "MANIFEST.json").read_text(encoding="utf-8"))
+    files["files"]["VERSION"] = {"sha256": "deadbeef"}
+    (prog / "MANIFEST.json").write_text(json.dumps(files), encoding="utf-8")
+
+    verdict = integrity.verify_program(prog, full=True)
+
+    assert verdict["ok"] is False, verdict
+    assert "VERSION" in verdict["modified"]
+
+
+def test_pip_console_scripts_in_runtime_scripts_are_vendor(tmp_path):
+    prog = _make_program(tmp_path)
+    scripts = prog / "runtime/Scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "wsdump.exe").write_bytes(b"MZ")
+
+    verdict = integrity.verify_program(prog, full=True)
+
+    assert verdict["ok"] is True, verdict
+    assert "runtime/Scripts/wsdump.exe" in verdict["vendor_extra"]

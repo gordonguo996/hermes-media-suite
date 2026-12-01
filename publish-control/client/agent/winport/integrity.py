@@ -62,7 +62,9 @@ IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt",
 #: reported 286 "清单外文件", all of them under this prefix.  Files that ARE in
 #: the manifest are still hashed here (a swapped dependency is still caught);
 #: only the untracked surplus is downgraded from FAIL to a reported note.
-VENDOR_TREES = ("runtime/Lib/site-packages/",)
+#: 2026-12-01 field evidence: ``runtime/Scripts/{idna,normalizer,wsdump}.exe``
+#: are pip console-script launchers created the same way -- same rule applies.
+VENDOR_TREES = ("runtime/Lib/site-packages/", "runtime/Scripts/")
 
 
 def _in_vendor_tree(rel: str) -> bool:
@@ -118,6 +120,15 @@ def _entry_digest(path: Path, info: dict) -> str:
     if info.get("self_binding"):
         return _self_binding_digest(path)
     return sha256_file(path)
+
+
+def _version_matches(path: Path, manifest: dict) -> bool:
+    """True when the VERSION file names the manifest's version, any line ending."""
+    try:
+        text = path.read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return False
+    return text == str(manifest.get("version") or "").strip()
 
 
 def _in_scope(rel: str, scopes) -> bool:
@@ -185,6 +196,15 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
             verdict["missing"].append(rel)
             continue
         try:
+            # 1.2.232: VERSION is a label, not code.  The updater rewrites it with
+            # a trailing newline while the installer writes it bare, so hashing the
+            # bytes flagged a perfectly correct upgrade as "VERSION modified" and
+            # rolled 1.2.231 back on a live machine.  Compare the version string
+            # instead of the byte layout.
+            if rel == "VERSION":
+                if not _version_matches(target, manifest):
+                    verdict["modified"].append(rel)
+                continue
             if _entry_digest(target, files[rel] or {}) != (files[rel] or {}).get("sha256"):
                 verdict["modified"].append(rel)
         except OSError as exc:
