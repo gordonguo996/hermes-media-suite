@@ -54,6 +54,20 @@ ROOT_FILES = ("bootstrap.bat", "show-machine-code.bat", "import-license.bat",
 IGNORED_ROOT_FILES = frozenset(("MANIFEST.json", "SHA256SUMS.txt",
                                 "uninstall.exe", "selfcheck.bat"))
 
+#: 1.2.231 (2026-12-01): the vendored Python tree under
+#: ``runtime/Lib/site-packages`` is not authored by us -- it is materialised by
+#: pip from wheels at install time and differs from the build stage (wheel
+#: metadata, ``tests/`` sub-packages, ``__pycache__``).  Treating every such
+#: untracked file as tamper paused publishing on healthy machines: 1.2.230
+#: reported 286 "清单外文件", all of them under this prefix.  Files that ARE in
+#: the manifest are still hashed here (a swapped dependency is still caught);
+#: only the untracked surplus is downgraded from FAIL to a reported note.
+VENDOR_TREES = ("runtime/Lib/site-packages/",)
+
+
+def _in_vendor_tree(rel: str) -> bool:
+    return any(rel.startswith(prefix) for prefix in VENDOR_TREES)
+
 #: build_bundle.py records the package binding in its canonical form with this
 #: field zeroed, so the binding can name the manifest that names the binding.
 #: A raw sha256 of the finished file would never equal that manifest entry.
@@ -140,6 +154,7 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
     manifest_path = program / manifest_name
     verdict = {"ok": False, "mode": "full" if full else "startup",
                "checked": 0, "modified": [], "missing": [], "extra": [],
+               "vendor_extra": [],
                "derived": [], "manifest": str(manifest_path),
                "program": str(program), "reason": ""}
     if not manifest_path.exists():
@@ -215,6 +230,11 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
         # 1.2.213: the two client-written state files are not launch chain.
         if _is_runtime_state(rel):
             continue
+        # 1.2.231: pip-installed surplus inside the vendored dependency tree is
+        # reported, not fatal (see VENDOR_TREES).
+        if _in_vendor_tree(rel):
+            verdict["vendor_extra"].append(rel)
+            continue
         verdict["extra"].append(rel)
 
     if checked == 0:
@@ -239,6 +259,9 @@ def verify_program(program, *, manifest_name="MANIFEST.json",
     else:
         verdict["reason"] = ""
         verdict["summary"] = "程序树完整性校验通过：共校验 %d 个文件。" % checked
+        if verdict["vendor_extra"]:
+            verdict["summary"] += ("该机依赖目录另有 %d 个非内置文件（pip 安装产生），"
+                                   "不影响发布。" % len(verdict["vendor_extra"]))
     return verdict
 
 
