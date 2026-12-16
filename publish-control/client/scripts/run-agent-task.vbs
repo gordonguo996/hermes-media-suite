@@ -243,28 +243,104 @@ End Sub
 ' ------------------------------------------------------------- single instance
 ' A directory is used as an atomic create: exactly one supervisor wins, even
 ' when HKCU Run and Task Scheduler fire together.  The owner file carries pid,
-' version and program path so a stale lock can be told from a live one.
+' version and program path so a stale lock can be told from a live one.  A
+' guard left behind by a killed process is reclaimed only after 30 seconds and
+' only when the lock owner is missing or dead.
 Function AcquireSupervisorLock()
-  Dim guard
+  Dim guard, createdGuard
   AcquireSupervisorLock = False
   lockFailure = "lock acquisition incomplete"
   If supervisorPid <= 0 Then Exit Function
   EnsureFolder dataDir & "\run"
   guard = lockDir & ".guard"
+  createdGuard = False
   On Error Resume Next
   Err.Clear
   fso.CreateFolder guard
   If Err.Number <> 0 Then
-    lockFailure = "guard create failed: " & guard & "; error " & Err.Number & ": " & Err.Description
+    If Err.Number = 58 Then
+      Err.Clear
+      On Error GoTo 0
+      If Not RecoverStaleSupervisorGuard(guard) Then Exit Function
+      On Error Resume Next
+      Err.Clear
+      fso.CreateFolder guard
+      If Err.Number = 0 Then
+        createdGuard = True
+      Else
+        lockFailure = "guard recreate failed: " & guard & "; error " & Err.Number & ": " & Err.Description
+      End If
+    Else
+      lockFailure = "guard create failed: " & guard & "; error " & Err.Number & ": " & Err.Description
+    End If
+  Else
+    createdGuard = True
+  End If
+  If Not createdGuard Then
     Err.Clear
     On Error GoTo 0
     Exit Function
   End If
+  Err.Clear
   On Error GoTo 0
   AcquireSupervisorLock = AcquireSupervisorLockInner()
   On Error Resume Next
   fso.DeleteFolder guard, True
   On Error GoTo 0
+End Function
+
+Function RecoverStaleSupervisorGuard(guard)
+  Dim f, age, txt, ownerPid
+  RecoverStaleSupervisorGuard = False
+  On Error Resume Next
+  Err.Clear
+  If Not fso.FolderExists(guard) Then
+    lockFailure = "guard disappeared before recovery: " & guard
+    Exit Function
+  End If
+  Set f = fso.GetFolder(guard)
+  age = DateDiff("s", f.DateCreated, Now)
+  If Err.Number <> 0 Then
+    lockFailure = "guard age unreadable: error " & Err.Number & ": " & Err.Description & "; " & guard
+    Err.Clear
+    Exit Function
+  End If
+  If age <= 30 Then
+    lockFailure = "guard busy or younger than 30 seconds: age=" & age & "s; " & guard
+    Exit Function
+  End If
+  If fso.FolderExists(lockDir) Then
+    txt = ReadAllText(lockOwner)
+    ownerPid = JsonNumberField(txt, "pid")
+    If ownerPid > 0 Then
+      If SupervisorAlive(ownerPid) Then
+        lockFailure = "guard owner alive or liveness uncertain: pid=" & ownerPid & "; refusing to delete guard"
+        Exit Function
+      End If
+    ElseIf AnyOtherSupervisorAlive() Then
+      lockFailure = "owner PID missing/unreadable and another supervisor is alive; refusing to delete guard"
+      Exit Function
+    End If
+  ElseIf AnyOtherSupervisorAlive() Then
+    lockFailure = "lock owner missing but another supervisor is alive; refusing to delete guard"
+    Exit Function
+  End If
+  Set f = fso.GetFolder(guard)
+  age = DateDiff("s", f.DateCreated, Now)
+  If Err.Number <> 0 Or age <= 30 Then
+    lockFailure = "guard changed before deletion: age=" & age & "; " & guard
+    Err.Clear
+    Exit Function
+  End If
+  Err.Clear
+  fso.DeleteFolder guard, True
+  If Err.Number <> 0 Then
+    lockFailure = "stale guard removal failed: error " & Err.Number & ": " & Err.Description
+    Err.Clear
+    Exit Function
+  End If
+  On Error GoTo 0
+  RecoverStaleSupervisorGuard = True
 End Function
 
 Function AcquireSupervisorLockInner()
@@ -276,22 +352,21 @@ Function AcquireSupervisorLockInner()
     Err.Clear
     Set f = fso.GetFolder(lockDir)
     age = DateDiff("s", f.DateCreated, Now)
-    If Err.Number <> 0 Or age < 30 Then
-      lockFailure = "lock age below 30 seconds or unreadable: age=" & age & "; " & Err.Description
+    If Err.Number <> 0 Or age <= 30 Then
+      lockFailure = "lock age not above 30 seconds or unreadable: age=" & age & "; " & Err.Description
       Err.Clear
       On Error GoTo 0
       Exit Function
     End If
     txt = ReadAllText(lockOwner)
     ownerPid = JsonNumberField(txt, "pid")
-    ' Unknown ownership is never evidence of death. An abandoned guard or
-    ' incomplete legacy owner requires manual recovery, not a second master.
-    If ownerPid <= 0 Then
-      lockFailure = "owner PID missing/unreadable; refusing reclamation"
-      Exit Function
-    End If
-    If SupervisorAlive(ownerPid) Then
-      lockFailure = "owner alive or liveness uncertain: pid=" & ownerPid & "; version=" & JsonStringField(txt, "version")
+    If ownerPid > 0 Then
+      If SupervisorAlive(ownerPid) Then
+        lockFailure = "owner alive or liveness uncertain: pid=" & ownerPid & "; version=" & JsonStringField(txt, "version")
+        Exit Function
+      End If
+    ElseIf AnyOtherSupervisorAlive() Then
+      lockFailure = "owner PID missing/unreadable and another supervisor is alive; refusing reclamation"
       Exit Function
     End If
     Err.Clear
@@ -348,6 +423,40 @@ Sub ReleaseSupervisorLock()
   End If
   On Error GoTo 0
 End Sub
+
+' When owner.txt was deleted or emptied, use WMI to make sure no other
+' supervisor for this machine is still alive before reclaiming its lock.  A
+' WMI failure is treated as uncertain and therefore keeps the lock.
+Function AnyOtherSupervisorAlive()
+  Dim wmi, procs, proc, found, name, commandLine
+  AnyOtherSupervisorAlive = True
+  On Error Resume Next
+  Err.Clear
+  Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  Set procs = wmi.ExecQuery("SELECT ProcessId, Name, CommandLine FROM Win32_Process WHERE ProcessId <> " & supervisorPid)
+  If Err.Number <> 0 Then
+    Err.Clear
+    Exit Function
+  End If
+  found = False
+  For Each proc In procs
+    name = LCase(proc.Name & "")
+    If name = "wscript.exe" Or name = "cscript.exe" Then
+      commandLine = proc.CommandLine & ""
+      If Len(commandLine) = 0 Then
+        found = True
+      ElseIf InStr(LCase(commandLine), "run-agent-task.vbs") > 0 Then
+        found = True
+      End If
+    End If
+  Next
+  If Err.Number = 0 Then AnyOtherSupervisorAlive = found
+  On Error GoTo 0
+End Function
 
 ' A supervisor is alive only while its command line still names this script;
 ' pid recycling alone must not keep a stale lock forever.

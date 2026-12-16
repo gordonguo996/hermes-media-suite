@@ -719,6 +719,59 @@ def activate_device(customer_id: str, device_id: str, rotate_token=True):
         c.close()
 
 
+def rotate_device_token(customer_id: str, device_id: str):
+    """Rotate one device's token regardless of its current status."""
+    customer_id = normalize_customer_id(customer_id)
+    device_id = str(device_id or "").strip()
+    now = time.time()
+    new_token = "dev_" + uuid.uuid4().hex
+    token_hash = hashlib.sha256(new_token.encode("utf-8")).hexdigest()
+    c = conn()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        _require_multidevice_schema(c)
+        if c.execute(
+                "SELECT 1 FROM customers WHERE customer_id=?",
+                (customer_id,)).fetchone() is None:
+            raise UnknownCustomer(customer_id)
+        row = c.execute(
+            "SELECT * FROM customer_devices WHERE device_id=? AND customer_id=?",
+            (device_id, customer_id)).fetchone()
+        if row is None:
+            raise UnknownDevice(device_id)
+        epoch = int(row["binding_epoch"] or 0) + 1
+        c.execute(
+            "UPDATE customer_devices SET token_hash=?, binding_epoch=?, "
+            "token_issued_at=?, updated=? WHERE device_id=? AND customer_id=?",
+            (token_hash, epoch, now, now, device_id, customer_id))
+        _device_event(c, customer_id, device_id, "token_rotated",
+                      {"binding_epoch": epoch})
+        # Anything still queued for the previous credential can never be
+        # claimed again: poll_remote serves the oldest row first, so those
+        # rows would block every new request with 409 forever.  Retire them
+        # (do not delete: they are the audit trail of what the operator sent).
+        c.execute(
+            "UPDATE remote_ops SET status='needs_reconcile', updated=? "
+            "WHERE customer_id=? AND device_id=? AND status IN ('queued','running') "
+            "AND coalesce(binding_epoch,0) < ?",
+            (now, customer_id, device_id, epoch))
+        c.commit()
+        return {
+            "ok": True,
+            "device_id": device_id,
+            "token": new_token,
+            "binding_epoch": epoch,
+        }
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        c.close()
+
+
 def set_default_device(customer_id: str, device_id: str):
     customer_id = normalize_customer_id(customer_id)
     device_id = str(device_id or "").strip()
@@ -1728,6 +1781,12 @@ class UnknownCustomer(Exception):
         self.customer_id = customer_id
 
 
+class UnknownDevice(Exception):
+    def __init__(self, device_id):
+        super().__init__(f"unknown device: {device_id}")
+        self.device_id = device_id
+
+
 # ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
@@ -2287,6 +2346,27 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {
                     "ok": False, "error": "unknown customer",
                     "code": "CUSTOMER_NOT_FOUND", "customer_id": customer_id})
+
+        rotate_match = re.fullmatch(
+            r"/api/customers/([^/]+)/devices/([^/]+)/rotate", path)
+        if rotate_match:
+            customer_id = self._normalize_or_400(
+                unquote(rotate_match.group(1)))
+            if customer_id is None:
+                return
+            device_id = unquote(rotate_match.group(2))
+            try:
+                result = rotate_device_token(customer_id, device_id)
+            except UnknownCustomer:
+                return self._send(404, {
+                    "ok": False, "error": "unknown customer",
+                    "code": "CUSTOMER_NOT_FOUND", "customer_id": customer_id})
+            except UnknownDevice:
+                return self._send(404, {
+                    "ok": False, "error": "unknown device",
+                    "code": "DEVICE_NOT_FOUND", "customer_id": customer_id,
+                    "device_id": device_id})
+            return self._send(200, result)
 
         device_action = re.fullmatch(
             r"/api/customers/([^/]+)/devices/([^/]+)/(isolate|retire|activate|default)",

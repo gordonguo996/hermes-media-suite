@@ -7186,11 +7186,81 @@ def set_once_title(chat_id, text):
     reply(chat_id, "\u6807\u9898\u5df2\u8bbe\u4e3a\uff1a%s" % (t or ONCE_TITLE_OVERRIDE.get(chat_id) or ONCE_DEFAULT_TITLE))
 
 
-def verify_published(title, since_ts, timeout=420):
-    """Re-read both douyin works lists and confirm the work really exists."""
+_DY_CLI_PROVIDER_LOCK = threading.Lock()
+_DY_CLI_PROVIDER = None
+
+
+def _load_dy_cli_provider_class():
+    """Locate the read-only dy_cli adapter in the control-plane tree."""
+    parent = os.path.dirname(BASE)
+    candidates = [
+        os.environ.get("DY_CLI_PROVIDER_DIR") or "",
+        BASE,
+        parent,
+        os.path.join(parent, "publish_control"),
+    ]
+    seen = set()
+    for directory in candidates:
+        directory = os.path.abspath(os.path.expanduser(str(directory or "")))
+        if not directory or directory in seen:
+            continue
+        seen.add(directory)
+        if not os.path.isfile(os.path.join(directory, "dy_cli_provider.py")):
+            continue
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+        try:
+            import dy_cli_provider
+            return getattr(dy_cli_provider, "DyCliProvider", None)
+        except Exception as exc:
+            print("[dy-cli-readback] provider import failed: %s" % type(exc).__name__, flush=True)
+    return None
+
+
+def _get_dy_cli_provider():
+    """Reuse one provider so per-device single-flight state stays shared."""
+    global _DY_CLI_PROVIDER
+    if _DY_CLI_PROVIDER is not None:
+        return _DY_CLI_PROVIDER
+    with _DY_CLI_PROVIDER_LOCK:
+        if _DY_CLI_PROVIDER is not None:
+            return _DY_CLI_PROVIDER
+        provider_cls = _load_dy_cli_provider_class()
+        if provider_cls is None:
+            return None
+        try:
+            _DY_CLI_PROVIDER = provider_cls()
+        except Exception as exc:
+            print("[dy-cli-readback] provider init failed: %s" % type(exc).__name__, flush=True)
+            return None
+    return _DY_CLI_PROVIDER
+
+
+def _readback_identity_for_chat(chat_id):
+    """Resolve explicit customer/device identity; never invent machine A."""
+    if not CONTROL_URL:
+        return None, None
     try:
-        run_cli(["collect-all", "--skip-xingtu"], timeout=timeout)
-        base = WORKER_ROOT + r"\out\douyin"
+        customer = lookup_customer(chat_id) or {}
+    except Exception:
+        return None, None
+    cid = str(customer.get("customer_id") or "")
+    did = str(customer.get("active_device_id") or customer.get("device_id") or "")
+    if cid and not did:
+        try:
+            device = select_customer_device(cid, require_online=False)
+        except Exception:
+            device = None
+        did = str((device or {}).get("device_id") or "")
+    return (cid or None), (did or None)
+
+
+def _legacy_verify_published(title, since_ts, timeout=420, customer_id=None):
+    """Existing collect-all + works-list readback, kept as the fallback."""
+    try:
+        run_cli(["collect-all", "--skip-xingtu"], timeout=timeout,
+                customer_id=customer_id)
+        base = customer_data_root(customer_id) + r"\out\douyin"
         code = ("import glob,json,os,io;"
                 "fs=glob.glob(os.path.join(r'%s','*.json'));"
                 "fs.sort(key=os.path.getmtime,reverse=True);"
@@ -7209,7 +7279,8 @@ def verify_published(title, since_ts, timeout=420):
         recs = json.loads(line)
         key = re.sub(r"\s+", "", str(title or ""))
         if not key:
-            return False, "no-title"
+            return {"matched": False, "title": title, "published_at": None,
+                    "via": "legacy", "reason": "no-title"}
         best = None
         for t, ts in recs:
             tt = re.sub(r"\s+", "", str(t or ""))
@@ -7223,9 +7294,85 @@ def verify_published(title, since_ts, timeout=420):
                         best = str(ts)
             except Exception:
                 continue
-        return (True, best) if best else (False, "not-in-list")
+        if best:
+            return {"matched": True, "title": title, "published_at": best,
+                    "video_id": None, "via": "legacy"}
+        return {"matched": False, "title": title, "published_at": None,
+                "via": "legacy", "reason": "not-in-list"}
     except Exception as exc:
-        return False, str(exc)[:120]
+        return {"matched": False, "title": title, "published_at": None,
+                "via": "legacy", "reason": str(exc)[:120],
+                "error": str(exc)[:120]}
+
+
+def _verify_published_tuple(result):
+    if isinstance(result, dict):
+        if result.get("matched"):
+            info = (result.get("published_at") or result.get("title")
+                    or result.get("video_id") or "verified")
+            return True, str(info)
+        reason = result.get("reason") or result.get("error") or "not-in-list"
+        return False, str(reason)[:120]
+    if isinstance(result, (tuple, list)) and len(result) >= 2:
+        return bool(result[0]), str(result[1])[:120]
+    return bool(result), str(result or "")
+
+
+def verify_published(title, since_ts, timeout=420, customer_id=None,
+                     device_id=None, platform="douyin", local_appdata=None):
+    """Re-read the works list; dy_cli is a read-only sidecar, legacy stays fallback."""
+    cache = {}
+
+    def legacy_reader(_record=None):
+        if "value" not in cache:
+            cache["value"] = _legacy_verify_published(
+                title, since_ts, timeout=timeout, customer_id=customer_id)
+        return dict(cache["value"])
+
+    # Missing identity must not fall back to machine A or any other default.
+    if not customer_id or not device_id:
+        return _verify_published_tuple(legacy_reader())
+    try:
+        provider = _get_dy_cli_provider()
+    except Exception as exc:
+        print("[dy-cli-readback] provider unavailable: %s" % type(exc).__name__, flush=True)
+        provider = None
+    if provider is None:
+        return _verify_published_tuple(legacy_reader())
+    record = {
+        "title": title,
+        "published_at": since_ts,
+        "customer_id": str(customer_id),
+        "device_id": str(device_id),
+        "platform": str(platform or "douyin"),
+        "local_appdata": str(local_appdata or ""),
+        "legacy_reader": legacy_reader,
+    }
+    try:
+        result = provider.readback(record)
+    except Exception as exc:
+        print("[dy-cli-readback] readback failed: %s; using legacy" % type(exc).__name__, flush=True)
+        return _verify_published_tuple(legacy_reader())
+    if not isinstance(result, dict):
+        print("[dy-cli-readback] invalid result type=%s; using legacy" % type(result).__name__, flush=True)
+        return _verify_published_tuple(legacy_reader())
+    if not result.get("matched") and result.get("needs_legacy_confirmation"):
+        print("[dy-cli-readback] legacy confirmation required; using legacy", flush=True)
+        return _verify_published_tuple(legacy_reader())
+    if isinstance(result, dict):
+        mode = str(result.get("mode") or "off")
+        via = str(result.get("via") or "legacy")
+        reason = str(result.get("reason") or "")
+        shadow = result.get("dy_cli_shadow")
+        if isinstance(shadow, dict):
+            diff = result.get("shadow_diff") if isinstance(result.get("shadow_diff"), dict) else {}
+            print("[dy-cli-readback] mode=%s via=%s matched=%s legacy=%s cli=%s reason=%s" % (
+                mode, via, bool(result.get("matched")), diff.get("legacy_matched"),
+                diff.get("cli_matched"), shadow.get("reason") or reason), flush=True)
+        else:
+            print("[dy-cli-readback] mode=%s via=%s matched=%s reason=%s" % (
+                mode, via, bool(result.get("matched")), reason), flush=True)
+    return _verify_published_tuple(result)
 
 
 def confirm_once_publish(chat_id):
@@ -7264,7 +7411,12 @@ def confirm_once_publish(chat_id):
                 if ok:
                     _once_mark(it["video"])
                     ok_n += 1
-                    _v, _info = verify_published(it["title"], _t0)
+                    _cid, _did = _readback_identity_for_chat(chat_id)
+                    _v, _info = verify_published(
+                        it["title"], _t0,
+                        customer_id=it.get("customer_id") or _cid,
+                        device_id=it.get("device_id") or _did,
+                    )
                     if _v:
                         reply(chat_id, "\u7b2c %d \u6761\u5df2\u53d1\u5e76\u56de\u8bfb\u786e\u8ba4\uff1a%s\uff08%s\uff09" % (k, it["video"], _info))
                     else:
