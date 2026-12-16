@@ -7255,12 +7255,11 @@ def _readback_identity_for_chat(chat_id):
     return (cid or None), (did or None)
 
 
-def _legacy_verify_published(title, since_ts, timeout=420, customer_id=None):
+def _legacy_verify_published(title, since_ts, timeout=420):
     """Existing collect-all + works-list readback, kept as the fallback."""
     try:
-        run_cli(["collect-all", "--skip-xingtu"], timeout=timeout,
-                customer_id=customer_id)
-        base = customer_data_root(customer_id) + r"\out\douyin"
+        run_cli(["collect-all", "--skip-xingtu"], timeout=timeout)
+        base = WORKER_ROOT + r"\out\douyin"
         code = ("import glob,json,os,io;"
                 "fs=glob.glob(os.path.join(r'%s','*.json'));"
                 "fs.sort(key=os.path.getmtime,reverse=True);"
@@ -7326,7 +7325,7 @@ def verify_published(title, since_ts, timeout=420, customer_id=None,
     def legacy_reader(_record=None):
         if "value" not in cache:
             cache["value"] = _legacy_verify_published(
-                title, since_ts, timeout=timeout, customer_id=customer_id)
+                title, since_ts, timeout=timeout)
         return dict(cache["value"])
 
     # Missing identity must not fall back to machine A or any other default.

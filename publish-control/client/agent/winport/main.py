@@ -620,15 +620,81 @@ def _run_agent(layout, logger, args) -> int:
     # (empty / null / "httpnot-a-url" all fail).
     panel_ok = _valid_panel_url(panel_url)
 
+    update_loop = None
+    integrity_watcher = None
+    tray = None
+    shutdown_event = threading.Event()
+    clean_shutdown_requested = False
+    cleanup_lock = threading.Lock()
+    cleanup_started = False
+    cleanup_finished = threading.Event()
+
+    def _cleanup_agent(clean):
+        nonlocal cleanup_started
+        with cleanup_lock:
+            if cleanup_started:
+                owner = False
+            else:
+                cleanup_started = True
+                approval_stop.set()
+                shutdown_event.set()
+                owner = True
+        if not owner:
+            cleanup_finished.wait(40.0)
+            return
+        try:
+            if update_loop is not None:
+                try:
+                    update_loop.stop()
+                except Exception as exc:
+                    logger.error("update loop stop failed: %s", exc)
+            try:
+                _stop_agentpoll()
+            except Exception as exc:
+                logger.error("agentpoll stop failed: %s", exc)
+            if remote is not None:
+                try:
+                    remote.stop()
+                except Exception as exc:
+                    logger.error("remote channel stop failed: %s", exc)
+            _clear_ready_marker(layout, logger)
+            if integrity_watcher is not None:
+                try:
+                    integrity_watcher.stop()
+                except Exception as exc:
+                    logger.error("integrity watcher stop failed: %s", exc)
+            if tray is not None:
+                try:
+                    tray.stop()
+                except Exception as exc:
+                    logger.error("tray stop failed: %s", exc)
+            if clean:
+                _write_clean_exit_marker(layout, logger)
+            guard.release()
+        finally:
+            cleanup_finished.set()
+
+    def _stop(*_):
+        nonlocal clean_shutdown_requested
+        clean_shutdown_requested = True
+        if cleanup_started:
+            return
+        _cleanup_agent(clean=True)
+        raise SystemExit(EXIT_OK)
+
     daemon = Daemon(layout, downlink=_default_downlink(layout, logger),
                     logger=logger, settings=settings, channels=channels)
     tray = TrayApp(layout, on_check_now=daemon.run_round,
                    on_open_panel=(lambda: _open_panel(panel_url, logger)),
+                   on_quit=_stop,
                    status_provider=lambda: _tray_rows(daemon.channel_rows,
                                                       environments),
                    logger=logger)
     daemon.notify = tray.notify
     tray.start()
+    if shutdown_event.is_set():
+        _cleanup_agent(clean=True)
+        return EXIT_OK
     if not integrity_state.get("ok"):
         try:
             tray.notify("漫剧发布助手：程序文件不完整",
@@ -640,36 +706,40 @@ def _run_agent(layout, logger, args) -> int:
     # 1.2.228: re-check the FULL program tree periodically while resident.  The
     # first check already ran above; this thread waits one interval first so a
     # 350 MB tree is not re-hashed twice at every boot.
-    integrity_watcher = None
-    try:
-        from .integrity_guard import IntegrityWatcher, interval_from_settings
-        integrity_watcher = IntegrityWatcher(
-            layout, logger=logger, notify=tray.notify,
-            interval=interval_from_settings(settings), version=VERSION)
-        integrity_watcher.start()
-    except Exception as exc:
-        logger.error("integrity watcher startup failed: %s", exc)
+    with cleanup_lock:
+        should_start_integrity = not cleanup_started
+    if should_start_integrity:
+        try:
+            from .integrity_guard import IntegrityWatcher, interval_from_settings
+            integrity_watcher = IntegrityWatcher(
+                layout, logger=logger, notify=tray.notify,
+                interval=interval_from_settings(settings), version=VERSION)
+            integrity_watcher.start()
+        except Exception as exc:
+            logger.error("integrity watcher startup failed: %s", exc)
 
     # 1.2.5: explicit readiness marker -> the launcher / panel do a real, timed
     # handshake instead of a blind sleep.  "ready" is TRUE only when the control
     # panel actually came up; a failed panel is never reported as ready.
-    try:
-        from .jsonio import write_json
-        write_json(Path(layout.run) / "agent-ready.json",
-                   {"pid": identity["pid"] if panel_ok else None,
-                    "agent_pid": identity["agent_pid"] if panel_ok else None,
-                    "pid_chain": list(identity["pid_chain"]) if panel_ok else [],
-                    "ready": panel_ok, "panel_url": panel_url,
-                    "panel_error": panel_error,
-                    "instance": instance_token if panel_ok else None,
-                    "ts": time.time(), "version": VERSION,
-                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-        logger.info("readiness marker written (ready=%s panel=%s)",
-                    panel_ok, panel_url)
-    except OSError as exc:
-        logger.error("could not write readiness marker: %s", exc)
+    with cleanup_lock:
+        if not cleanup_started:
+            try:
+                from .jsonio import write_json
+                write_json(Path(layout.run) / "agent-ready.json",
+                           {"pid": identity["pid"] if panel_ok else None,
+                            "agent_pid": identity["agent_pid"] if panel_ok else None,
+                            "pid_chain": list(identity["pid_chain"]) if panel_ok else [],
+                            "ready": panel_ok, "panel_url": panel_url,
+                            "panel_error": panel_error,
+                            "instance": instance_token if panel_ok else None,
+                            "ts": time.time(), "version": VERSION,
+                            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+                logger.info("readiness marker written (ready=%s panel=%s)",
+                            panel_ok, panel_url)
+            except OSError as exc:
+                logger.error("could not write readiness marker: %s", exc)
 
-    if not panel_ok:
+    if not panel_ok and not shutdown_event.is_set():
         raise WinPortError(
             f"\u63a7\u5236\u9762\u677f\u672a\u80fd\u542f\u52a8\uff08{panel_error}\uff09\uff0c\u5df2\u6309\u5931\u8d25\u5904\u7406\uff08\u9000\u51fa\u7801\u975e 0\uff09\u3002"
             f"\u8865\u6551\uff1a1) \u786e\u8ba4\u63a7\u5236\u9762\u677f\u4f7f\u7528\u7684\u672c\u673a\u670d\u52a1\u6ca1\u6709\u88ab\u522b\u7684\u7a0b\u5e8f\u5360\u7528\uff1b"
@@ -678,45 +748,32 @@ def _run_agent(layout, logger, args) -> int:
             f"{Path(layout.logs) / 'agent.out'}",
             exit_code=EXIT_CONFIG)
 
-    if remote is not None:
-        try:
-            remote.start()
-        except Exception as exc:
-            logger.error("remote channel startup failed: %s", exc)
+    with cleanup_lock:
+        if remote is not None and not cleanup_started:
+            try:
+                remote.start()
+            except Exception as exc:
+                logger.error("remote channel startup failed: %s", exc)
 
     # Incremental update loop.  It only acts while there is no in-flight
     # publish and no publish lock, and it never runs in --once diagnostics.
-    update_loop = None
-    shutdown_event = threading.Event()
-    if not args.once and panel_ok:
-        try:
-            from .updater import UpdateLoop
-            update_loop = UpdateLoop(
-                layout,
-                health_url=panel_url.rstrip("/") + "/healthz",
-                shutdown=shutdown_event.set,
-                logger=logger,
-            )
-            update_loop.start()
-        except Exception as exc:
-            logger.error("update loop startup failed: %s", exc)
+    with cleanup_lock:
+        if not args.once and panel_ok and not cleanup_started:
+            try:
+                from .updater import UpdateLoop
+                update_loop = UpdateLoop(
+                    layout,
+                    health_url=panel_url.rstrip("/") + "/healthz",
+                    shutdown=shutdown_event.set,
+                    logger=logger,
+                )
+                update_loop.start()
+            except Exception as exc:
+                logger.error("update loop startup failed: %s", exc)
 
-    clean_shutdown_requested = False
-
-    def _stop(*_):
-        nonlocal clean_shutdown_requested
-        clean_shutdown_requested = True
-        approval_stop.set()
-        shutdown_event.set()
-        if update_loop is not None:
-            update_loop.stop()
-        _stop_agentpoll()
-        _clear_ready_marker(layout, logger)
-        if integrity_watcher is not None:
-            integrity_watcher.stop()
-        tray.stop()
-        guard.release()
-        raise SystemExit(EXIT_OK)
+    if shutdown_event.is_set():
+        _cleanup_agent(clean=True)
+        return EXIT_OK
 
     try:
         signal.signal(signal.SIGTERM, _stop)
@@ -731,20 +788,7 @@ def _run_agent(layout, logger, args) -> int:
         normal_return = True
         return code
     finally:
-        approval_stop.set()
-        shutdown_event.set()
-        if update_loop is not None:
-            update_loop.stop()
-        _stop_agentpoll()
-        if remote is not None:
-            remote.stop()
-        _clear_ready_marker(layout, logger)
-        if integrity_watcher is not None:
-            integrity_watcher.stop()
-        tray.stop()
-        guard.release()
-        if normal_return or clean_shutdown_requested:
-            _write_clean_exit_marker(layout, logger)
+        _cleanup_agent(clean=normal_return or clean_shutdown_requested)
 
 
 if __name__ == "__main__":

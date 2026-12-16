@@ -101,6 +101,32 @@ class DyCliReadbackIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.client_calls), 1)
         self.assertEqual(self.cli_calls[0]["customer_id"], None)
 
+    def test_legacy_readback_matches_1232_with_explicit_identity(self) -> None:
+        with mock.patch.object(self.bot, "_get_dy_cli_provider", return_value=None):
+            ok, info = self.bot.verify_published(
+                "expected title",
+                self.since_ts,
+                timeout=321,
+                customer_id=A_CUSTOMER,
+                device_id=A_DEVICE,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(info, self.timestamp)
+        self.assertEqual(
+            self.cli_calls,
+            [{
+                "args": ["collect-all", "--skip-xingtu"],
+                "timeout": 321,
+                "customer_id": None,
+            }],
+        )
+        expected_root = (self.bot.WORKER_ROOT + r"\out\douyin").replace("\\", "\\\\")
+        self.assertIn(expected_root, self.client_calls[0]["code"])
+        customer_root = (
+            self.bot.customer_data_root(A_CUSTOMER) + r"\out\douyin"
+        ).replace("\\", "\\\\")
+        self.assertNotIn(customer_root, self.client_calls[0]["code"])
+
     def test_machine_a_shadow_keeps_legacy_decision_and_observes_cli(self) -> None:
         router = FakeCliRouter(
             responses=[DEFAULT_AUTH_STATUS, video_list_payload(title="different title")]
@@ -119,6 +145,14 @@ class DyCliReadbackIntegrationTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(info, self.timestamp)
         self.assertEqual(len(self.client_calls), 1)
+        self.assertEqual(
+            self.cli_calls[0],
+            {
+                "args": ["collect-all", "--skip-xingtu"],
+                "timeout": 420,
+                "customer_id": None,
+            },
+        )
         self.assertTrue(provider.wait_for_background_tasks(2.0))
         self.assertTrue(transport.exec_calls)
         self.assertIn("mode=shadow", out.getvalue())

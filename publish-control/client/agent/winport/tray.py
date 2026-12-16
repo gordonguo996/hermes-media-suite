@@ -11,11 +11,13 @@ import threading
 
 class TrayApp:
     def __init__(self, layout, on_check_now=None, on_open_reports=None,
-                 on_open_panel=None, status_provider=None, logger=None):
+                 on_open_panel=None, on_quit=None, status_provider=None,
+                 logger=None):
         self.layout = layout
         self.on_check_now = on_check_now
         self.on_open_reports = on_open_reports
         self.on_open_panel = on_open_panel
+        self.on_quit = on_quit
         self.status_provider = status_provider
         self.logger = logger
         self._icon = None
@@ -65,6 +67,15 @@ class TrayApp:
             if self.on_open_panel:
                 self.on_open_panel()
 
+        def _quit(icon, item):
+            try:
+                if self.on_quit:
+                    self.on_quit()
+            except SystemExit:
+                pass
+            finally:
+                self.stop()
+
         items = [pystray.MenuItem("打开控制面板", _panel),
                  pystray.MenuItem("立即检查", _check),
                  pystray.MenuItem("打开报表", _reports)]
@@ -80,6 +91,8 @@ class TrayApp:
                 label = (f"{row.get('platform_name', row.get('platform', '?'))}"
                          f" {row.get('nickname', '')}：{row.get('status', '?')}")
                 items.append(pystray.MenuItem(label, None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem("退出", _quit))
         menu = pystray.Menu(*items)
         self._icon = pystray.Icon("publish-assistant", image,
                                   "漫剧发布助手", menu)
@@ -88,8 +101,9 @@ class TrayApp:
         return True
 
     def stop(self) -> None:
-        if self._icon:
+        icon, self._icon = self._icon, None
+        if icon:
             try:
-                self._icon.stop()
+                icon.stop()
             except Exception:
                 pass
