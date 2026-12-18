@@ -37,6 +37,7 @@ from .secure_io import (assert_no_reparse_chain, copy_hashed_file,
 from .subprocess_text import hidden_window_options
 
 VIDEO_SUFFIXES = (".mp4", ".mov")
+COVER_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -508,22 +509,35 @@ def prepare(config, payload=None, command_id=None):
     cover_digests = {}
     covers_payload = payload.get("covers")
     if isinstance(covers_payload, dict):
+        cover_roots = [Path(os.path.abspath(os.fspath(Path(layout.root) / "covers")))]
+        cover_roots.extend(_publish_roots(layout))
         for kind in ("vertical", "horizontal"):
             value = str(covers_payload.get(kind) or "").strip()
             if not value:
                 continue
-            cover_path = Path(value)
-            if not cover_path.is_absolute():
-                cover_path = Path(layout.root) / value
+            raw_cover = Path(value)
+            if not raw_cover.is_absolute():
+                raw_cover = Path(layout.root) / value
+            cover_path = Path(os.path.abspath(os.fspath(raw_cover)))
+            cover_root = next((r for r in cover_roots if is_within(cover_path, r)), None)
+            if cover_root is None or cover_path.suffix.lower() not in COVER_SUFFIXES:
+                return {"ok": False, "stage": "prepare", "error": "unsafe_cover_path",
+                        "message": "封面路径不安全或格式不支持（%s）：%s" % (kind, value)}
+            check_root = Path(os.path.abspath(os.fspath(layout.root))) if is_within(cover_path, layout.root) else cover_root
             try:
-                cover_path = cover_path.resolve()
-            except OSError:
-                pass
-            if not cover_path.is_file():
+                assert_no_reparse_chain(cover_path, root=check_root)
+                st = secure_stat(cover_path, root=check_root)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EINVAL):
+                    return {"ok": False, "stage": "prepare", "error": "unsafe_cover_path",
+                            "message": "封面路径包含符号链接（%s）：%s" % (kind, value)}
+                return {"ok": False, "stage": "prepare", "error": "cover_missing",
+                        "message": "封面文件不存在（%s）：%s" % (kind, value)}
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
                 return {"ok": False, "stage": "prepare", "error": "cover_missing",
                         "message": "封面文件不存在（%s）：%s" % (kind, value)}
             cover_paths[kind] = str(cover_path)
-            cover_digests[kind] = sha256_file(cover_path)
+            cover_digests[kind] = sha256_file(cover_path, root=check_root)
     topics = _topics(payload.get("topics"))
     item_topics = payload.get("item_topics")
     now = datetime.now(CN_TZ)
@@ -537,17 +551,8 @@ def prepare(config, payload=None, command_id=None):
 
     # 1.2.153: schedule into the next legal window instead of now+30s, which
     # always tripped SCHEDULE_OUT_OF_WINDOW when min_lead_minutes > 0.
-    from .schedule import next_slot, pick_slots
-    try:
-        planned = pick_slots(len(files), now, settings=settings)
-    except Exception:
-        planned = []
-    items = []
+    staged = []
     for index, path in enumerate(files, 1):
-        slot = planned[index - 1] if len(planned) >= index else None
-        if slot is None:
-            slot = next_slot(now, settings=settings)
-        schedule_at = slot.replace(microsecond=0).isoformat()
         title = _item_title(path, title_override)
         item_topic = topics
         if isinstance(item_topics, dict):
@@ -576,6 +581,68 @@ def prepare(config, payload=None, command_id=None):
         except OSError as exc:
             return {"ok": False, "stage": "prepare",
                     "error": "unsafe_inbox_path", "message": str(exc)}
+        staged.append((index, path, title, item_topic, item_dir,
+                       staged_source, digest, _size))
+
+    from .schedule import pick_slots
+    now = datetime.now(CN_TZ)
+    items_to_plan = [
+        {"_item_index": item[0], "account_id": channel.account_id}
+        for item in staged
+    ]
+    try:
+        plan_result = pick_slots(items_to_plan, now, settings=settings)
+    except Exception as exc:
+        return {"ok": False, "stage": "prepare", "error": "schedule_failed",
+                "message": str(exc)}
+    if isinstance(plan_result, dict):
+        placed = plan_result.get("placed")
+        if placed is None:
+            placed = plan_result.get("slots") or []
+        unplaced = plan_result.get("unplaced") or []
+    elif hasattr(plan_result, "placed") or hasattr(plan_result, "unplaced"):
+        placed = getattr(plan_result, "placed", None) or []
+        unplaced = getattr(plan_result, "unplaced", None) or []
+    elif isinstance(plan_result, tuple) and len(plan_result) == 2:
+        placed, unplaced = plan_result
+    else:
+        placed, unplaced = list(plan_result or []), []
+    slot_by_index = {}
+    for pos, entry in enumerate(placed, 1):
+        idx = pos
+        raw_slot = entry
+        if isinstance(entry, dict):
+            nested = entry.get("item") if isinstance(entry.get("item"), dict) else {}
+            idx = entry.get("_item_index", nested.get("_item_index", pos))
+            raw_slot = (entry.get("slot") or entry.get("schedule_at")
+                        or entry.get("scheduled_at"))
+        elif hasattr(entry, "slot") or hasattr(entry, "schedule_at"):
+            nested = getattr(entry, "item", None)
+            idx = (nested.get("_item_index", pos) if isinstance(nested, dict)
+                   else getattr(entry, "_item_index", pos))
+            raw_slot = (getattr(entry, "slot", None)
+                        or getattr(entry, "schedule_at", None))
+        elif isinstance(entry, tuple) and len(entry) == 2:
+            if isinstance(entry[0], dict):
+                idx = entry[0].get("_item_index", pos)
+                raw_slot = entry[1]
+            else:
+                raw_slot = entry[0]
+        if isinstance(raw_slot, datetime):
+            slot_by_index[idx] = raw_slot.replace(microsecond=0).isoformat()
+        elif isinstance(raw_slot, str) and raw_slot:
+            slot_by_index[idx] = raw_slot
+    if unplaced or any(item[0] not in slot_by_index for item in staged):
+        overflow = len(unplaced) or sum(
+            1 for item in staged if item[0] not in slot_by_index)
+        return {"ok": False, "stage": "prepare", "error": "schedule_overflow",
+                "unplaced": overflow,
+                "message": "排期容量不足，%d 条视频无法排入可用时间窗" % overflow}
+
+    items = []
+    for (index, path, title, item_topic, item_dir,
+         staged_source, digest, _size) in staged:
+        schedule_at = slot_by_index[index]
         piece = {
             "title": title,
             "copy_body": title,

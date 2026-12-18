@@ -521,6 +521,18 @@ def resolve_control_plane_setting(
     return None
 
 
+def _connect_sqlite_ro(db_path: Path, *, timeout: float = 2.0) -> sqlite3.Connection:
+    resolved = str(db_path.resolve())
+    if os.name == "nt":
+        normalized = resolved.replace("\\", "/")
+        if not normalized.startswith("/"):
+            normalized = "/" + normalized
+        uri = "file:" + urllib.parse.quote(normalized, safe="/:") + "?mode=ro"
+    else:
+        uri = "file:" + urllib.parse.quote(resolved, safe="/") + "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
+
+
 def resolve_control_db_path(
     explicit: Optional[str | os.PathLike[str]] = None,
     *,
@@ -946,11 +958,7 @@ class ControlPlaneClient:
         sqlite_timeout = max(0.1, min(float(timeout), 2.0))
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(
-                f"{db_path.resolve().as_uri()}?mode=ro",
-                uri=True,
-                timeout=sqlite_timeout,
-            )
+            conn = _connect_sqlite_ro(db_path, timeout=sqlite_timeout)
             conn.row_factory = sqlite3.Row
             table_info = conn.execute('PRAGMA table_info("remote_ops")').fetchall()
             if not table_info:

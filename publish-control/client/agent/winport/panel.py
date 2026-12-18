@@ -19,15 +19,20 @@ page shows counts, domains, ports and reasons.
 """
 
 from __future__ import annotations
+from .subprocess_text import text_mode_options
 
+import hmac
 import html
 import json
 import logging
+import os
 import re
+import secrets
 import threading
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import chrome, health
 from .jsonio import write_json
@@ -1271,7 +1276,7 @@ footer p { margin: 0; }
 .status.st-warn, .pstatus.st-warn { color: #d9b36c !important; }
 .status.st-muted, .pstatus.st-muted { color: #9fb8cc !important; }
 """
-    return '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">\n<title>{title}</title>\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<style>{css}</style></head>\n<body>\n<header><h1>{title}</h1>\n<p class="lead">\u6570\u636e\u548c\u8d26\u53f7\u53ea\u7559\u5728\u4f60\u8fd9\u53f0\u7535\u8111\u4e0a</p>\n<p class="lead">\u6296\u97f3\u53d1\u5e03\uff1a\u672c\u5730\u6d4b\u8bd5\u5b8c\u6210\uff1bWindows \u771f\u673a\u4e0e\u771f\u5b9e\u8d26\u53f7\u5c1a\u672a\u9a8c\u6536</p>\n<p class="lead">\u9047\u5230\u9a8c\u8bc1\u7801\u6216\u767b\u5f55\u5931\u6548\uff0c\u624d\u9700\u8981\u4f60\u5230\u7535\u8111\u524d</p>\n<div class="statusline">\n  <span class="item"><span class="dot st-muted"></span>\u5df2\u7528 {account_count} / {account_limit} \u4e2a\u8d26\u53f7</span>\n  <span class="item"><span class="dot {banner_class}"></span>{chrome_text} {chrome_link}</span>\n  <span class="item"><span class="dot {lic_class}"></span>{auth_text}</span>\n</div>\n<button onclick="licenseAction(\'machine-code\')">\u67e5\u770b\u673a\u5668\u7801</button>\n<button onclick="licenseAction(\'activate\')">\u91cd\u8bd5\u81ea\u52a8\u6388\u6743</button>\n<button onclick="licenseAction(\'diag-export\')">导出诊断包</button>\n<div class="codebox"><input id="act-code" type="text" maxlength="24" placeholder="激活码（服务商提供）" /><button onclick="activateWithCode()">用激活码激活</button></div>\n<details><summary>\u6388\u6743\u7ef4\u62a4</summary>\n<label>\u5bfc\u5165\u6388\u6743\uff08\u670d\u52a1\u5546\u7ef4\u62a4\u7528\uff09<input type="file" accept=".json" onchange="importLicense(this)"></label>\n</details><p id="license-result" role="status"></p></header>\n<section class="accountbar">\n  <div class="acctitle">\u6dfb\u52a0\u6296\u97f3\u8d26\u53f7</div>\n  <p class="lead">\u672c\u7248\u652f\u6301\u6296\u97f3\u3001\u661f\u56fe\uff1b\u5fae\u4fe1\uff08\u89c6\u9891\u53f7/\u516c\u4f17\u53f7\uff09\u3001\u5c0f\u7ea2\u4e66\u672c\u7248\u672a\u5f00\u901a\u3002</p>\n  <div class="addrow">\n    <input id="new-label" type="text" maxlength="30" value="{default_name}"\n           placeholder="\u5982 3\u53f7" {add_disabled} />\n    <label><input type="checkbox" name="platform" value="douyin" checked {add_disabled}>\u6296\u97f3</label>\n    <label><input type="checkbox" name="platform" value="xingtu" checked {add_disabled}>\u661f\u56fe</label>\n    <button id="add-btn" onclick="actAdd(this)" {add_disabled}>\u521b\u5efa\u8d26\u53f7</button>\n  </div>\n  <p class="acchint">{account_hint}</p>\n</section>\n<main>{cards}{cadence_html}</main>\n<section class="evidence"><details>\n  <summary>\u51fa\u9519\u8bb0\u5f55\uff08\u4fdd\u7559 {ev_days} \u5929\uff09 \xb7 \u67e5\u770b</summary>\n  <p>{ev_detail}\uff1a<span class="path">{ev_root}</span></p>\n</details></section>\n<footer><p>\u6296\u97f3\u53d1\u5e03\uff1a\u672c\u5730\u6d4b\u8bd5\u5b8c\u6210\uff1bWindows \u771f\u673a\u4e0e\u771f\u5b9e\u8d26\u53f7\u5c1a\u672a\u9a8c\u6536</p></footer>\n<div class="toast" id="toast"></div>\n<script>\nasync function licenseAction(kind) {{\n  const out = document.getElementById(\'license-result\');\n  out.textContent = \'\u6b63\u5728\u5904\u7406\uff0c\u8bf7\u7a0d\u5019\u2026\';\n  try {{\n    const r = await fetch(\'/api/\' + kind, {{method: \'POST\'}});\n    const d = await r.json();\n    out.textContent = d.reason || d.machine_id || d.error;\n  }} catch (e) {{ out.textContent = \'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u6216\u8054\u7cfb\u670d\u52a1\u5546\'; }}\n}}\nasync function activateWithCode() {{\n  const out = document.getElementById(\'license-result\');\n  const code = document.getElementById(\'act-code\').value.trim();\n  if (!code) {{ out.textContent = \'请先填写激活码\'; return; }}\n  out.textContent = \'正在激活，请稍候…\';\n  try {{\n    const r = await fetch(\'/api/activate-code\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{code: code}})}});\n    const d = await r.json();\n    out.textContent = d.reason || d.error || \'已激活\';\n    if (d.ok) setTimeout(() => location.reload(), 900);\n  }} catch (e) {{ out.textContent = \'激活失败，请检查网络后重试\'; }}\n}}\nasync function importLicense(input) {{\n  const out = document.getElementById(\'license-result\');\n  try {{\n    if (!input.files[0] || input.files[0].size > 262144) throw Error();\n    const license = JSON.parse(await input.files[0].text());\n    const r = await fetch(\'/api/license-import\', {{method:\'POST\',\n      headers:{{\'Content-Type\':\'application/json\'}}, body:JSON.stringify({{license}})}});\n    const d = await r.json(); out.textContent = d.reason || d.error;\n  }} catch (e) {{ out.textContent = \'\u6388\u6743\u6587\u4ef6\u65e0\u6548\u6216\u64cd\u4f5c\u5931\u8d25\'; }}\n}}\nasync function act(kind, channel, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/\' + kind + \'?channel=\' + encodeURIComponent(channel),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast((data.result && (data.result.message || data.result.reason)) ||\n          (data.error || \'\u5b8c\u6210\'));\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function actEnv(env, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/open-env?env=\' + encodeURIComponent(env),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast((data.result && (data.result.message || data.result.reason)) ||\n          (data.error || \'\u5b8c\u6210\'));\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function actAdd(btn) {{\n  btn.disabled = true;\n  const label = document.getElementById(\'new-label\').value.trim();\n  const platforms = Array.from(document.querySelectorAll(\'input[name=platform]:checked\'))\n    .map(el => el.value);\n  if (!platforms.length) {{\n    toast(\'\u8bf7\u81f3\u5c11\u9009\u62e9\u4e00\u4e2a\u5e73\u53f0\');\n    btn.disabled = false;\n    return;\n  }}\n  try {{\n    const r = await fetch(\'/api/add-env\', {{\n      method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{label: label, platforms: platforms}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function disableEnv(env, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/disable-env?env=\' + encodeURIComponent(env),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function deleteEnv(env, btn) {{\n  if (!confirm(\'\u786e\u5b9a\u5220\u9664\u8fd9\u4e2a\u8d26\u53f7\uff1f\u5386\u53f2\u6570\u636e\u4f1a\u79fb\u5165\u56de\u6536\u7ad9\uff0c\u4e0d\u4f1a\u76f4\u63a5\u6e05\u9664\u3002\')) return;\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/delete-env?env=\' + encodeURIComponent(env) + \'&confirm=true\',\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function saveCadence(btn) {{ btn.disabled = true; const maxPerDay = parseInt(document.getElementById("cadence-max").value || "0", 10); const minGap = parseInt(document.getElementById("cadence-min-gap").value || "5", 10); const maxGap = parseInt(document.getElementById("cadence-max-gap").value || "8", 10); try {{ const r = await fetch("/api/cadence", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ max_per_day: maxPerDay, gap_min: minGap, gap_max: maxGap, cross_account_gap_minutes: [minGap, maxGap] }}) }}); const data = await r.json(); toast(data.result?.message || data.error || "发布节奏已保存"); if (data.result?.ok) setTimeout(() => location.reload(), 650); if (data.state) applyState(data.state); }} catch (e) {{ toast("操作失败，请稍后再试"); }} btn.disabled = false; }}\nasync function setRemoteChannel(input) {{\n  input.disabled = true;\n  try {{\n    const r = await fetch(\'/api/remote-channel\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: input.checked}})}});\n    if (!r.ok) throw new Error(\'save failed\');\n    toast(\'\u8fdc\u7a0b\u534f\u52a9\u8bbe\u7f6e\u5df2\u4fdd\u5b58\');\n    setTimeout(function () {{ location.reload(); }}, 600);\n  }} catch (e) {{ input.checked = !input.checked; toast(\'\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\'); }}\n  input.disabled = false;\n}}\nasync function setRemoteAssist(enabled, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/remote-assist\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: enabled, hours: null}})}});\n    const d = await r.json();\n    if (!r.ok || d.error) throw new Error(d.error || \'save failed\');\n    toast(enabled ? \'\u8fdc\u7a0b\u534f\u52a9\u5df2\u5f00\u542f\uff0c\u76f4\u5230\u4f60\u624b\u52a8\u5173\u95ed\' : \'\u8fdc\u7a0b\u534f\u52a9\u5df2\u5173\u95ed\');\n    setTimeout(function () {{ location.reload(); }}, 600);\n  }} catch (e) {{ toast(\'\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function setManualMode(enabled) {{\n  try {{\n    const r = await fetch(\'/api/cadence-manual-mode\', {{\n      method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: !!enabled}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || (enabled ? \'\u5df2\u5f00\u542f\u624b\u5de5\u6a21\u5f0f\' : \'\u5df2\u5173\u95ed\u624b\u5de5\u6a21\u5f0f\'));\n    if (data.result?.ok) setTimeout(() => location.reload(), 400);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n}}\nasync function saveCadenceTime(taskId, btn) {{\n  const input = document.getElementById(\'time-\' + taskId);\n  const scheduleAt = input.value.trim();\n  if (!scheduleAt) {{ toast(\'\u8bf7\u586b\u5199\u8ba1\u5212\u53d1\u5e03\u65f6\u95f4\'); return; }}\n  btn.disabled = true;\n  try {{\n    let body = {{task_id: taskId, schedule_at: scheduleAt, override: false}};\n    let r = await fetch(\'/api/cadence-set-time\', {{\n      method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify(body)\n    }});\n    let data = await r.json();\n    if (!data.result?.ok && data.result?.code === \'OUTSIDE_WINDOW\') {{\n      if (!confirm(data.result.message + \'\\n\u662f\u5426\u786e\u8ba4\u8986\u76d6\u65f6\u6bb5\u9650\u5236\uff1f\')) {{ btn.disabled = false; return; }}\n      body.override = true;\n      r = await fetch(\'/api/cadence-set-time\', {{\n        method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n        body: JSON.stringify(body)\n      }});\n      data = await r.json();\n    }}\n    toast(data.result?.message || data.error || \'\u8ba1\u5212\u65f6\u95f4\u5df2\u66f4\u65b0\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function markManualPublished(itemId, accountId, btn) {{\n  btn.disabled = true;\n  try {{\n    const query = \'?item=\' + encodeURIComponent(itemId) + \'&account=\' + encodeURIComponent(accountId);\n    const collected = await (await fetch(\'/api/cadence-manual-evidence\' + query, {{method: \'POST\'}})).json();\n    if (!collected.result?.ok) {{\n      toast(collected.result?.message || \'\u672a\u53d6\u5f97\u5e73\u53f0\u56de\u6267\uff0c\u4fdd\u6301\u672a\u6838\u9a8c\'); btn.disabled = false; return;\n    }}\n    const r = await fetch(\'/api/cadence-manual-published\' + query, {{\n      method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{evidence_ref: collected.result.evidence_ref}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5df2\u8bb0\u5f55\u624b\u5de5\u53d1\u5e03\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function cancelCadenceTask(taskId, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/cancel-cadence?task=\' + encodeURIComponent(taskId),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5df2\u53d6\u6d88\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nfunction applyState(state) {{\n  for (const card of (state.environments || [])) {{\n    const el = document.querySelector(\'[data-env="\' + card.env_id + \'"]\');\n    if (!el) continue;\n    el.querySelector(\'.status\').textContent = ENV_LABELS[card.status] || \'\u5f02\u5e38\';\n    setStatusClass(el.querySelector(\'.status\'), ENV_CLASSES[card.status]);\n    setStatusClass(el.querySelector(\'.dot\'), ENV_CLASSES[card.status]);\n    for (const row of (card.rows || [])) {{\n      const pr = el.querySelector(\'[data-row="\' + row.channel_id + \'"]\');\n      if (!pr) continue;\n      const label = ACC_LABELS[row.account_state] || ENV_LABELS[row.status] || \'\u5f02\u5e38\';\n      const statusClass = ACC_CLASSES[row.account_state] || ENV_CLASSES[row.status];\n      pr.querySelector(\'.pstatus\').textContent = label;\n      setStatusClass(pr.querySelector(\'.dot\'), statusClass);\n      setStatusClass(pr.querySelector(\'.pstatus\'), statusClass);\n      const hint = pr.querySelector(\'.phint\');\n      if (hint) hint.textContent = HINTS[row.account_state] || \'\';\n    }}\n  }}\n}}\nfunction setStatusClass(el, cls) {{\n  if (!el) return;\n  el.classList.remove(\'st-ok\', \'st-bad\', \'st-warn\', \'st-muted\');\n  el.classList.add(cls || \'st-muted\');\n}}\nconst ENV_CLASSES = {env_classes};\nconst ACC_CLASSES = {acc_classes};\nconst ENV_LABELS = {env_labels};\nconst ACC_LABELS = {acc_labels};\nconst HINTS = {hints};\nlet timer;\nfunction toast(msg) {{\n  const el = document.getElementById(\'toast\');\n  el.textContent = msg; el.classList.add(\'show\');\n  clearTimeout(timer); timer = setTimeout(() => el.classList.remove(\'show\'), 6000);\n}}\n</script></body></html>\n'.format(title=title, cards=cards, cadence_html=cadence_html, css=css,
+    return '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">\n<title>{title}</title>\n<meta name="viewport" content="width=device-width,initial-scale=1">\n<style>{css}</style></head>\n<body>\n<header><h1>{title}</h1>\n<p class="lead">\u6570\u636e\u548c\u8d26\u53f7\u53ea\u7559\u5728\u4f60\u8fd9\u53f0\u7535\u8111\u4e0a</p>\n<p class="lead">\u6296\u97f3\u53d1\u5e03\uff1a\u672c\u5730\u6d4b\u8bd5\u5b8c\u6210\uff1bWindows \u771f\u673a\u4e0e\u771f\u5b9e\u8d26\u53f7\u5c1a\u672a\u9a8c\u6536</p>\n<p class="lead">\u9047\u5230\u9a8c\u8bc1\u7801\u6216\u767b\u5f55\u5931\u6548\uff0c\u624d\u9700\u8981\u4f60\u5230\u7535\u8111\u524d</p>\n<div class="statusline">\n  <span class="item"><span class="dot st-muted"></span>\u5df2\u7528 {account_count} / {account_limit} \u4e2a\u8d26\u53f7</span>\n  <span class="item"><span class="dot {banner_class}"></span>{chrome_text} {chrome_link}</span>\n  <span class="item"><span class="dot {lic_class}"></span>{auth_text}</span>\n</div>\n<button onclick="licenseAction(\'machine-code\')">\u67e5\u770b\u673a\u5668\u7801</button>\n<button onclick="licenseAction(\'activate\')">\u91cd\u8bd5\u81ea\u52a8\u6388\u6743</button>\n<button onclick="licenseAction(\'diag-export\')">导出诊断包</button>\n<div class="codebox"><input id="act-code" type="text" maxlength="24" placeholder="激活码（服务商提供）" /><button onclick="activateWithCode()">用激活码激活</button></div>\n<details><summary>\u6388\u6743\u7ef4\u62a4</summary>\n<label>\u5bfc\u5165\u6388\u6743\uff08\u670d\u52a1\u5546\u7ef4\u62a4\u7528\uff09<input type="file" accept=".json" onchange="importLicense(this)"></label>\n</details><p id="license-result" role="status"></p></header>\n<section class="accountbar">\n  <div class="acctitle">\u6dfb\u52a0\u6296\u97f3\u8d26\u53f7</div>\n  <p class="lead">\u672c\u7248\u652f\u6301\u6296\u97f3\u3001\u661f\u56fe\uff1b\u5fae\u4fe1\uff08\u89c6\u9891\u53f7/\u516c\u4f17\u53f7\uff09\u3001\u5c0f\u7ea2\u4e66\u672c\u7248\u672a\u5f00\u901a\u3002</p>\n  <div class="addrow">\n    <input id="new-label" type="text" maxlength="30" value="{default_name}"\n           placeholder="\u5982 3\u53f7" {add_disabled} />\n    <label><input type="checkbox" name="platform" value="douyin" checked {add_disabled}>\u6296\u97f3</label>\n    <label><input type="checkbox" name="platform" value="xingtu" checked {add_disabled}>\u661f\u56fe</label>\n    <button id="add-btn" onclick="actAdd(this)" {add_disabled}>\u521b\u5efa\u8d26\u53f7</button>\n  </div>\n  <p class="acchint">{account_hint}</p>\n</section>\n<main>{cards}{cadence_html}</main>\n<section class="evidence"><details>\n  <summary>\u51fa\u9519\u8bb0\u5f55\uff08\u4fdd\u7559 {ev_days} \u5929\uff09 \xb7 \u67e5\u770b</summary>\n  <p>{ev_detail}\uff1a<span class="path">{ev_root}</span></p>\n</details></section>\n<footer><p>\u6296\u97f3\u53d1\u5e03\uff1a\u672c\u5730\u6d4b\u8bd5\u5b8c\u6210\uff1bWindows \u771f\u673a\u4e0e\u771f\u5b9e\u8d26\u53f7\u5c1a\u672a\u9a8c\u6536</p></footer>\n<div class="toast" id="toast"></div>\n<script>\nasync function licenseAction(kind) {{\n  const out = document.getElementById(\'license-result\');\n  out.textContent = \'\u6b63\u5728\u5904\u7406\uff0c\u8bf7\u7a0d\u5019\u2026\';\n  try {{\n    const r = await fetch(\'/api/\' + kind, {{method: \'POST\'}});\n    const d = await r.json();\n    out.textContent = d.reason || d.machine_id || d.error;\n  }} catch (e) {{ out.textContent = \'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u6216\u8054\u7cfb\u670d\u52a1\u5546\'; }}\n}}\nasync function activateWithCode() {{\n  const out = document.getElementById(\'license-result\');\n  const code = document.getElementById(\'act-code\').value.trim();\n  if (!code) {{ out.textContent = \'请先填写激活码\'; return; }}\n  out.textContent = \'正在激活，请稍候…\';\n  try {{\n    const r = await fetch(\'/api/activate-code\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{code: code}})}});\n    const d = await r.json();\n    out.textContent = d.reason || d.error || \'已激活\';\n    if (d.ok) setTimeout(() => location.reload(), 900);\n  }} catch (e) {{ out.textContent = \'激活失败，请检查网络后重试\'; }}\n}}\nasync function importLicense(input) {{\n  const out = document.getElementById(\'license-result\');\n  try {{\n    if (!input.files[0] || input.files[0].size > 262144) throw Error();\n    const license = JSON.parse(await input.files[0].text());\n    const r = await fetch(\'/api/license-import\', {{method:\'POST\',\n      headers:{{\'Content-Type\':\'application/json\'}}, body:JSON.stringify({{license}})}});\n    const d = await r.json(); out.textContent = d.reason || d.error;\n  }} catch (e) {{ out.textContent = \'\u6388\u6743\u6587\u4ef6\u65e0\u6548\u6216\u64cd\u4f5c\u5931\u8d25\'; }}\n}}\nasync function act(kind, channel, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/\' + kind + \'?channel=\' + encodeURIComponent(channel),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast((data.result && (data.result.message || data.result.reason)) ||\n          (data.error || \'\u5b8c\u6210\'));\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function actEnv(env, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/open-env?env=\' + encodeURIComponent(env),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast((data.result && (data.result.message || data.result.reason)) ||\n          (data.error || \'\u5b8c\u6210\'));\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function actAdd(btn) {{\n  btn.disabled = true;\n  const label = document.getElementById(\'new-label\').value.trim();\n  const platforms = Array.from(document.querySelectorAll(\'input[name=platform]:checked\'))\n    .map(el => el.value);\n  if (!platforms.length) {{\n    toast(\'\u8bf7\u81f3\u5c11\u9009\u62e9\u4e00\u4e2a\u5e73\u53f0\');\n    btn.disabled = false;\n    return;\n  }}\n  try {{\n    const r = await fetch(\'/api/add-env\', {{\n      method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{label: label, platforms: platforms}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function disableEnv(env, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/disable-env?env=\' + encodeURIComponent(env),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function deleteEnv(env, btn) {{\n  if (!confirm(\'\u786e\u5b9a\u5220\u9664\u8fd9\u4e2a\u8d26\u53f7\uff1f\u5386\u53f2\u6570\u636e\u4f1a\u79fb\u5165\u56de\u6536\u7ad9\uff0c\u4e0d\u4f1a\u76f4\u63a5\u6e05\u9664\u3002\')) return;\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/delete-env?env=\' + encodeURIComponent(env) + \'&confirm=true\',\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5b8c\u6210\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function saveCadence(btn) {{ btn.disabled = true; const maxPerDay = parseInt(document.getElementById("cadence-max").value || "0", 10); const minGap = parseInt(document.getElementById("cadence-min-gap").value || "5", 10); const maxGap = parseInt(document.getElementById("cadence-max-gap").value || "8", 10); try {{ const r = await fetch("/api/cadence", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ max_per_day: maxPerDay, gap_min: minGap, gap_max: maxGap, cross_account_gap_minutes: [minGap, maxGap] }}) }}); const data = await r.json(); toast(data.result?.message || data.error || "发布节奏已保存"); if (data.result?.ok) setTimeout(() => location.reload(), 650); if (data.state) applyState(data.state); }} catch (e) {{ toast("操作失败，请稍后再试"); }} btn.disabled = false; }}\nasync function setRemoteChannel(input) {{\n  input.disabled = true;\n  try {{\n    const r = await fetch(\'/api/remote-channel\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: input.checked}})}});\n    if (!r.ok) throw new Error(\'save failed\');\n    toast(\'\u8fdc\u7a0b\u534f\u52a9\u8bbe\u7f6e\u5df2\u4fdd\u5b58\');\n    setTimeout(function () {{ location.reload(); }}, 600);\n  }} catch (e) {{ input.checked = !input.checked; toast(\'\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\'); }}\n  input.disabled = false;\n}}\nasync function setRemoteAssist(enabled, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/remote-assist\', {{method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: enabled, hours: null}})}});\n    const d = await r.json();\n    if (!r.ok || d.error) throw new Error(d.error || \'save failed\');\n    toast(enabled ? \'\u8fdc\u7a0b\u534f\u52a9\u5df2\u5f00\u542f\uff0c\u76f4\u5230\u4f60\u624b\u52a8\u5173\u95ed\' : \'\u8fdc\u7a0b\u534f\u52a9\u5df2\u5173\u95ed\');\n    setTimeout(function () {{ location.reload(); }}, 600);\n  }} catch (e) {{ toast(\'\u4fdd\u5b58\u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function setManualMode(enabled) {{\n  try {{\n    const r = await fetch(\'/api/cadence-manual-mode\', {{\n      method: \'POST\',\n      headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{enabled: !!enabled}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || (enabled ? \'\u5df2\u5f00\u542f\u624b\u5de5\u6a21\u5f0f\' : \'\u5df2\u5173\u95ed\u624b\u5de5\u6a21\u5f0f\'));\n    if (data.result?.ok) setTimeout(() => location.reload(), 400);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n}}\nfunction _cssEsc(s) {{ return (typeof CSS !== \'undefined\' && CSS.escape) ? CSS.escape(String(s)) : String(s); }}\nasync function saveCadenceTime(taskId, btn) {{\n  const input = document.getElementById(\'time-\' + taskId) || document.querySelector(\'#\' + _cssEsc(\'time-\' + taskId));\n  if (!input) return;\n  const scheduleAt = input.value.trim();\n  if (!scheduleAt) {{ toast(\'\u8bf7\u586b\u5199\u8ba1\u5212\u53d1\u5e03\u65f6\u95f4\'); return; }}\n  btn.disabled = true;\n  try {{\n    let body = {{task_id: taskId, schedule_at: scheduleAt, override: false}};\n    let r = await fetch(\'/api/cadence-set-time\', {{\n      method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify(body)\n    }});\n    let data = await r.json();\n    if (!data.result?.ok && data.result?.code === \'OUTSIDE_WINDOW\') {{\n      if (!confirm(data.result.message + \'\\n\u662f\u5426\u786e\u8ba4\u8986\u76d6\u65f6\u6bb5\u9650\u5236\uff1f\')) {{ btn.disabled = false; return; }}\n      body.override = true;\n      r = await fetch(\'/api/cadence-set-time\', {{\n        method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n        body: JSON.stringify(body)\n      }});\n      data = await r.json();\n    }}\n    toast(data.result?.message || data.error || \'\u8ba1\u5212\u65f6\u95f4\u5df2\u66f4\u65b0\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function markManualPublished(itemId, accountId, btn) {{\n  btn.disabled = true;\n  try {{\n    const query = \'?item=\' + encodeURIComponent(itemId) + \'&account=\' + encodeURIComponent(accountId);\n    const collected = await (await fetch(\'/api/cadence-manual-evidence\' + query, {{method: \'POST\'}})).json();\n    if (!collected.result?.ok) {{\n      toast(collected.result?.message || \'\u672a\u53d6\u5f97\u5e73\u53f0\u56de\u6267\uff0c\u4fdd\u6301\u672a\u6838\u9a8c\'); btn.disabled = false; return;\n    }}\n    const r = await fetch(\'/api/cadence-manual-published\' + query, {{\n      method: \'POST\', headers: {{\'Content-Type\': \'application/json\'}},\n      body: JSON.stringify({{evidence_ref: collected.result.evidence_ref}})\n    }});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5df2\u8bb0\u5f55\u624b\u5de5\u53d1\u5e03\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nasync function cancelCadenceTask(taskId, btn) {{\n  btn.disabled = true;\n  try {{\n    const r = await fetch(\'/api/cancel-cadence?task=\' + encodeURIComponent(taskId),\n                          {{method: \'POST\'}});\n    const data = await r.json();\n    toast(data.result?.message || data.error || \'\u5df2\u53d6\u6d88\');\n    if (data.result?.ok) setTimeout(() => location.reload(), 650);\n    if (data.state) applyState(data.state);\n  }} catch (e) {{ toast(\'\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\'); }}\n  btn.disabled = false;\n}}\nfunction applyState(state) {{\n  for (const card of (state.environments || [])) {{\n    const el = document.querySelector(\'[data-env="\' + _cssEsc(card.env_id) + \'"]\');\n    if (!el) continue;\n    el.querySelector(\'.status\').textContent = ENV_LABELS[card.status] || \'\u5f02\u5e38\';\n    setStatusClass(el.querySelector(\'.status\'), ENV_CLASSES[card.status]);\n    setStatusClass(el.querySelector(\'.dot\'), ENV_CLASSES[card.status]);\n    for (const row of (card.rows || [])) {{\n      const pr = el.querySelector(\'[data-row="\' + _cssEsc(row.channel_id) + \'"]\');\n      if (!pr) continue;\n      const label = ACC_LABELS[row.account_state] || ENV_LABELS[row.status] || \'\u5f02\u5e38\';\n      const statusClass = ACC_CLASSES[row.account_state] || ENV_CLASSES[row.status];\n      pr.querySelector(\'.pstatus\').textContent = label;\n      setStatusClass(pr.querySelector(\'.dot\'), statusClass);\n      setStatusClass(pr.querySelector(\'.pstatus\'), statusClass);\n      const hint = pr.querySelector(\'.phint\');\n      if (hint) hint.textContent = HINTS[row.account_state] || \'\';\n    }}\n  }}\n}}\nfunction setStatusClass(el, cls) {{\n  if (!el) return;\n  el.classList.remove(\'st-ok\', \'st-bad\', \'st-warn\', \'st-muted\');\n  el.classList.add(cls || \'st-muted\');\n}}\nconst ENV_CLASSES = {env_classes};\nconst ACC_CLASSES = {acc_classes};\nconst ENV_LABELS = {env_labels};\nconst ACC_LABELS = {acc_labels};\nconst HINTS = {hints};\nlet timer;\nfunction toast(msg) {{\n  const el = document.getElementById(\'toast\');\n  el.textContent = msg; el.classList.add(\'show\');\n  clearTimeout(timer); timer = setTimeout(() => el.classList.remove(\'show\'), 6000);\n}}\n</script></body></html>\n'.format(title=title, cards=cards, cadence_html=cadence_html, css=css,
            env_classes=json.dumps(ENV_STATUS_CLASSES), chrome_text=chrome_view["text"],
            chrome_link=chrome_link,
            banner_color=banner_color, lic_color=lic_color,
@@ -1287,6 +1292,15 @@ footer p { margin: 0; }
 
 
 _render_html_base = render_html
+
+
+def _must_replace(page: str, old: str, new: str, tag: str) -> str:
+    count = page.count(old)
+    if count != 1:
+        logging.getLogger("winport.panel").error(
+            "panel template patch failed for %s (matches=%d)", tag, count)
+        raise RuntimeError(f"panel template patch failed: {tag} (matches={count})")
+    return page.replace(old, new, 1)
 
 
 def _auto_activation_available(state=None) -> bool:
@@ -1313,29 +1327,42 @@ def render_html(state):
                      "bad": "st-bad"}.get(control.get("level"), "st-muted")
     control_text = html.escape(str(control.get("text")
                                    or "飞书接入：未连接（尚未获取接入配置）"))
-    page = page.replace(
+    page = _must_replace(
+        page,
         '''</div>\n<button onclick="licenseAction('machine-code')">''',
         '''  <span class="item" id="control-status-line"><span class="dot '''
         + control_class + '''"></span>''' + control_text
-        + '''</span>\n</div>\n<button onclick="licenseAction('machine-code')">''')
-    page = page.replace(
+        + '''</span>\n</div>\n<button onclick="licenseAction('machine-code')">''',
+        "control-status-line")
+    page = _must_replace(
+        page,
         '''<button onclick="activateWithCode()">用激活码激活</button></div>''',
         '''<button onclick="activateWithCode()">用激活码激活</button>'''
         '''<button id="control-refresh-btn" onclick="refreshControl(this)">'''
-        '''重新获取接入配置</button></div>''')
+        '''重新获取接入配置</button></div>''',
+        "control-refresh-btn")
     if not _auto_activation_available(state):
-        page = page.replace(
+        page = _must_replace(
+            page,
             '''<button onclick="licenseAction('activate')">重试自动授权</button>''',
-            '')
-    page = page.replace(
+            '',
+            "hide-auto-activate")
+    else:
+        page = _must_replace(
+            page,
+            '''onclick="licenseAction('activate')"''',
+            '''onclick="licenseAction('activate', this)"''',
+            "activate-btn-arg")
+    page = _must_replace(
+        page,
         '''onclick="licenseAction('machine-code')"''',
-        '''onclick="licenseAction('machine-code', this)"''')
-    page = page.replace(
-        '''onclick="licenseAction('activate')"''',
-        '''onclick="licenseAction('activate', this)"''')
-    page = page.replace(
+        '''onclick="licenseAction('machine-code', this)"''',
+        "machine-code-btn-arg")
+    page = _must_replace(
+        page,
         '''<button onclick="activateWithCode()">''',
-        '''<button id="act-code-btn" onclick="activateWithCode(this)">''')
+        '''<button id="act-code-btn" onclick="activateWithCode(this)">''',
+        "act-code-btn")
     old_js = '''async function licenseAction(kind) {
   const out = document.getElementById('license-result');
   out.textContent = '\u6b63\u5728\u5904\u7406\uff0c\u8bf7\u7a0d\u5019\u2026';
@@ -1421,6 +1448,17 @@ async function pollControlStatus(token, deadline) {
   controlStatusPollTimer = setTimeout(
     () => pollControlStatus(token, deadline), CONTROL_STATUS_POLL_MS);
 }
+(function () {
+  if (typeof window === 'undefined') { return; }
+  if (window.location.search.indexOf('token=') !== -1) {
+    try { history.replaceState(null, '', window.location.pathname + window.location.hash); } catch (e) {}
+  }
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    const opts = Object.assign({credentials: 'same-origin'}, init || {});
+    return origFetch(input, opts);
+  };
+})();
 function startControlStatusPoll() {
   stopControlStatusPoll();
   const token = controlStatusPollToken;
@@ -1466,7 +1504,7 @@ async function activateWithCode(btn) {
   }
   if (target) target.disabled = false;
 }'''
-    page = page.replace(old_js, new_js)
+    page = _must_replace(page, old_js, new_js, "license-js")
     refresh_js = '''async function refreshControl(btn) {
   const out = document.getElementById('license-result');
   const input = document.getElementById('act-code');
@@ -1485,8 +1523,256 @@ async function activateWithCode(btn) {
   if (btn) btn.disabled = false;
 }
 '''
-    return page.replace('async function importLicense(input) {',
-                        refresh_js + 'async function importLicense(input) {')
+    return _must_replace(page, 'async function importLicense(input) {',
+                         refresh_js + 'async function importLicense(input) {', "refresh-js")
+
+
+def _current_user_identity() -> tuple[str, str]:
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            check=False, capture_output=True, **text_mode_options(), timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return "", ""
+    if proc.returncode != 0 or not proc.stdout:
+        return "", ""
+    parts = [p.strip().strip('"') for p in proc.stdout.strip().splitlines()[0].split(",")]
+    if len(parts) >= 2 and parts[-1].startswith("S-1-"):
+        return parts[0], parts[-1]
+    return "", ""
+
+
+def _current_user_sid() -> str:
+    return _current_user_identity()[1]
+
+
+def _harden_private_path(path: Path) -> None:
+    path = Path(path)
+    is_dir = path.is_dir()
+    if is_dir:
+        try:
+            from .paths import private_directory
+        except ImportError:
+            private_directory = None
+        if callable(private_directory):
+            private_directory(path)
+    if os.name != "nt":
+        os.chmod(path, 0o700 if is_dir else 0o600)
+        return
+    import subprocess
+    import tempfile
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    whoami_acct, raw_sid = _current_user_identity()
+    sid = (raw_sid or _current_user_sid()).strip().lstrip("*")
+    if not sid or not sid.upper().startswith("S-1-"):
+        raise OSError(f"cannot determine current user SID to harden ACL on {path}")
+    user_sid_up = sid.upper()
+    user_names_up: set[str] = set()
+    if whoami_acct.strip():
+        user_names_up.add(whoami_acct.strip().upper())
+        user_names_up.add(whoami_acct.strip().split("\\")[-1].upper())
+    env_user = (os.environ.get("USERNAME") or "").strip()
+    env_dom = (os.environ.get("USERDOMAIN") or "").strip()
+    if env_user:
+        user_names_up.add(env_user.upper())
+        if env_dom:
+            user_names_up.add(f"{env_dom}\\{env_user}".upper())
+    perm_suffix = ":(OI)(CI)F" if is_dir else ":F"
+    proc = subprocess.run(
+        ["icacls", str(path), "/inheritance:r",
+         "/grant:r", f"*{sid}{perm_suffix}",
+         "/grant:r", f"*S-1-5-18{perm_suffix}"],
+        check=False, capture_output=True, **text_mode_options(), timeout=15,
+        creationflags=flags,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        raise OSError(f"icacls failed on {path}: {err}")
+
+    def _classify_sid(p: str) -> str:
+        pu = p.strip().lstrip("*").upper()
+        if pu == user_sid_up or (pu and pu in user_names_up):
+            return "user"
+        if pu in ("S-1-5-18", "SYSTEM", "NT AUTHORITY\\SYSTEM"):
+            return "system"
+        if pu in ("S-1-5-32-544", "ADMINISTRATORS", "BUILTIN\\ADMINISTRATORS"):
+            return "admin"
+        return "other"
+
+    def _parse_icacls_aces(raw: str) -> list[tuple[str, list[str]]]:
+        body = raw or ""
+        path_str = str(path)
+        idx = body.upper().find(path_str.upper())
+        if idx != -1:
+            body = body[idx + len(path_str):]
+        aces: list[tuple[str, list[str]]] = []
+        for line in body.splitlines():
+            s = line.strip()
+            if not s or ":" not in s or "(" not in s:
+                continue
+            head, rest = s.split(":", 1)
+            head = head.strip()
+            rest = rest.strip()
+            if not head or not rest.startswith("("):
+                continue
+            tokens = re.findall(r"\(([^)]*)\)", rest)
+            residual = re.sub(r"\([^)]*\)", "", rest).strip()
+            if not tokens or residual:
+                raise OSError(f"unparseable ACE permissions on {path}: {s!r}")
+            aces.append((head, [t.strip().upper() for t in tokens]))
+        return aces
+
+    def _parse_sddl_aces(sddl: str) -> list[tuple[str, list[str]]] | None:
+        m = re.search(r"D:([A-Z]*)((?:\([^)]*\))+)", (sddl or "").strip(), re.I)
+        if not m:
+            return None
+        dacl_flags = m.group(1).upper()
+        if "P" not in dacl_flags:
+            raise OSError(f"DACL inheritance not protected (flags={dacl_flags!r}) on {path}")
+        out: list[tuple[str, list[str]]] = []
+        for ace_body in re.findall(r"\(([^)]*)\)", m.group(2)):
+            fields = [f.strip() for f in ace_body.split(";")]
+            if len(fields) < 6:
+                raise OSError(f"malformed SDDL ACE on {path}: {ace_body!r}")
+            ace_type, ace_flags, rights, _obj, _inh, account = fields[:6]
+            at_up = ace_type.upper()
+            af_up = ace_flags.upper()
+            rights_up = rights.upper()
+            acct_sid = {"SY": "S-1-5-18", "BA": "S-1-5-32-544"}.get(account.upper(), account)
+            toks: list[str] = []
+            if "ID" in af_up:
+                toks.append("I")
+            if "OI" in af_up:
+                toks.append("OI")
+            if "CI" in af_up:
+                toks.append("CI")
+            if "IO" in af_up:
+                toks.append("IO")
+            if at_up != "A":
+                toks.append("DENY")
+            elif rights_up in ("FA", "GA", "0X1F01FF"):
+                toks.append("F")
+            else:
+                toks.append(rights_up or "OTHER")
+            out.append((f"*{acct_sid}", toks))
+        return out
+
+    def _read_acl() -> tuple[list[tuple[str, list[str]]] | None, bool]:
+        acl_tmp = Path(tempfile.gettempdir()) / f"winport_acl_{os.getpid()}_{secrets.token_hex(6)}.acl"
+        try:
+            sv = subprocess.run(
+                ["icacls", str(path), "/save", str(acl_tmp), "/q"],
+                check=False, capture_output=True, **text_mode_options(), timeout=10,
+                creationflags=flags,
+            )
+            if sv.returncode == 0 and acl_tmp.is_file():
+                raw_bytes = acl_tmp.read_bytes()
+                sddl_text = raw_bytes.decode("utf-16-le", errors="ignore") if b"\x00" in raw_bytes else raw_bytes.decode("utf-8", errors="ignore")
+                parsed_sddl = _parse_sddl_aces(sddl_text)
+                if parsed_sddl is not None:
+                    return parsed_sddl, True
+        except OSError:
+            raise
+        finally:
+            try:
+                acl_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        q = subprocess.run(
+            ["icacls", str(path)],
+            check=False, capture_output=True, **text_mode_options(), timeout=10,
+            creationflags=flags,
+        )
+        if q.returncode != 0:
+            return None, False
+        return _parse_icacls_aces(q.stdout or ""), False
+
+    initial_aces, initial_is_sddl = _read_acl()
+    if initial_aces and initial_is_sddl:
+        seen_rm: set[str] = set()
+        for principal, toks in initial_aces:
+            if _classify_sid(principal) == "other" or "DENY" in toks or "N" in toks:
+                key = principal.upper()
+                if key in seen_rm:
+                    continue
+                seen_rm.add(key)
+                for rm_flag in ("/remove:g", "/remove:d", "/remove"):
+                    subprocess.run(
+                        ["icacls", str(path), rm_flag, principal],
+                        check=False, capture_output=True, **text_mode_options(), timeout=10,
+                        creationflags=flags,
+                    )
+
+    verified_aces, _ = _read_acl()
+    if not verified_aces:
+        raise OSError(f"icacls verify failed or parsed no ACEs on {path}")
+
+    user_full = False
+    system_full = False
+    for principal, toks in verified_aces:
+        if "I" in toks:
+            raise OSError(f"ACL verification found inherited ACE on {path}: {principal}:{toks}")
+        if any(d in toks for d in ("DENY", "N")) or any(t.startswith("DENY") for t in toks):
+            raise OSError(f"ACL verification found deny/no-access ACE on {path}: {principal}:{toks}")
+        kind = _classify_sid(principal)
+        if kind == "other":
+            raise OSError(f"ACL verification found non-whitelisted principal on {path}: {principal}")
+        has_full = "F" in toks and "IO" not in toks and (not is_dir or ("OI" in toks and "CI" in toks))
+        if kind == "user" and has_full:
+            user_full = True
+        elif kind == "system" and has_full:
+            system_full = True
+    if not user_full:
+        raise OSError(f"ACL verification missing full-control Allow for current user SID on {path}")
+    if not system_full:
+        raise OSError(f"ACL verification missing full-control Allow for SYSTEM on {path}")
+
+
+def _write_panel_token(layout, token: str) -> None:
+    run_dir = getattr(layout, "run", None)
+    if not run_dir:
+        return
+    run_path = Path(run_dir)
+    token_path = run_path / "panel.token"
+    if os.name == "nt":
+        run_path.mkdir(parents=True, exist_ok=True)
+        _harden_private_path(run_path)
+        tmp_path = run_path / f"panel.token.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            try:
+                os.write(fd, token.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _harden_private_path(tmp_path)
+            os.replace(tmp_path, token_path)
+            _harden_private_path(token_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                token_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return
+    try:
+        run_path = Path(run_dir)
+        run_path.mkdir(parents=True, exist_ok=True)
+        _harden_private_path(run_path)
+        fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, token.encode("utf-8"))
+        finally:
+            os.close(fd)
+        _harden_private_path(token_path)
+    except OSError:
+        pass
 
 
 class PanelHandlers:
@@ -1494,7 +1780,8 @@ class PanelHandlers:
 
     def __init__(self, layout, channels, *, envs=None, opener=None, checker=None,
                  env_opener=None, tcp=None, processes=None, chrome_report=None,
-                 instance_token=None, remote_channel=None, restart_poller=None):
+                 instance_token=None, remote_channel=None, restart_poller=None,
+                 panel_token=None):
         self.layout = layout
         self.channels = channels
         self.envs = envs or []
@@ -1510,6 +1797,50 @@ class PanelHandlers:
         self.instance_token = instance_token or None
         self.remote_channel = remote_channel
         self.restart_poller = restart_poller
+        self.panel_token = ""
+        self._auth_lock = threading.Lock()
+        self._sessions: set[str] = set()
+        self._boot_tokens: set[str] = set()
+        candidate_token = panel_token or secrets.token_urlsafe(32)
+        _write_panel_token(self.layout, candidate_token)
+        self.panel_token = candidate_token
+
+    def issue_boot_token(self) -> str:
+        if not self.panel_token:
+            raise OSError("panel token unavailable; refusing to issue control session")
+        tok = secrets.token_urlsafe(32)
+        with self._auth_lock:
+            if len(self._boot_tokens) >= 32:
+                self._boot_tokens.clear()
+            self._boot_tokens.add(tok)
+        return tok
+
+    def exchange_session(self, candidate: str) -> str | None:
+        if not candidate:
+            return None
+        expected = self.panel_token or ""
+        matched = bool(expected and hmac.compare_digest(candidate, expected))
+        if not matched:
+            with self._auth_lock:
+                for bt in list(self._boot_tokens):
+                    if hmac.compare_digest(candidate, bt):
+                        self._boot_tokens.discard(bt)
+                        matched = True
+                        break
+        if not matched:
+            return None
+        sid = secrets.token_urlsafe(32)
+        with self._auth_lock:
+            if len(self._sessions) >= 64:
+                self._sessions.clear()
+            self._sessions.add(sid)
+        return sid
+
+    def valid_session(self, sid: str) -> bool:
+        if not sid:
+            return False
+        with self._auth_lock:
+            return any(hmac.compare_digest(sid, s) for s in self._sessions)
 
     def channel(self, channel_id):
         for channel in self.channels:
@@ -1710,14 +2041,36 @@ def make_handler(handlers: PanelHandlers):
         def log_message(self, fmt, *args):  # keep the panel quiet on stdout
             pass
 
-        def _send(self, code, body, content_type):
+        def _send(self, code, body, content_type, extra_headers=None):
             payload = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
+            for hk, hv in (extra_headers or ()):
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(payload)
+
+        def _session_cookie(self) -> str:
+            raw = self.headers.get("Cookie") or ""
+            if not raw:
+                return ""
+            jar = SimpleCookie()
+            try:
+                jar.load(raw)
+            except Exception:
+                return ""
+            morsel = jar.get("panel_session")
+            return morsel.value if morsel else ""
+
+        def _auth_ok(self) -> bool:
+            provided = self.headers.get("X-Panel-Token") or ""
+            expected_tok = getattr(handlers, "panel_token", "") or ""
+            if provided and expected_tok and hmac.compare_digest(provided, expected_tok):
+                return True
+            checker = getattr(handlers, "valid_session", None)
+            return bool(callable(checker) and checker(self._session_cookie()))
 
         def _json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False, indent=2)
@@ -1771,19 +2124,44 @@ def make_handler(handlers: PanelHandlers):
             if not self._loopback_ok():
                 self._json(403, {"error": "\u53ea\u5141\u8bb8\u672c\u673a\u9762\u677f\u64cd\u4f5c"})
                 return
-            readonly = {"/", "/index.html", "/healthz", "/api/state", "/api/support-code"}
+            readonly = {"/", "/index.html", "/healthz", "/api/state", "/api/support-code",
+                        "/api/control-status"}
             if parsed.path not in readonly and method != "POST":
                 self._json(405, {"error": "\u64cd\u4f5c\u63a5\u53e3\u53ea\u5141\u8bb8 POST"})
+                return
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                self._json(403, {"error": "\u62d2\u7edd\u8de8\u7ad9\u64cd\u4f5c\u672c\u673a\u9762\u677f"})
                 return
             if method == "POST":
                 origin = self.headers.get("Origin")
                 expected = "http://" + self.headers.get("Host", "")
-                if (origin and origin != expected) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                if not origin or origin != expected:
                     self._json(403, {"error": "\u62d2\u7edd\u8de8\u7ad9\u64cd\u4f5c\u672c\u673a\u9762\u677f"})
                     return
+            if parsed.path.startswith("/api/"):
+                if not self._auth_ok():
+                    self._json(403, {"error": "\u9762\u677f\u51ed\u8bc1\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u4ece\u684c\u9762\u5feb\u6377\u65b9\u5f0f\u6253\u5f00\u9762\u677f"})
+                    return
             if parsed.path in ("/", "/index.html"):
-                self._send(200, render_html(handlers.state()),
-                           "text/html; charset=utf-8")
+                extra = []
+                q_tok = (query.get("token") or [""])[0]
+                exchanger = getattr(handlers, "exchange_session", None)
+                if q_tok and callable(exchanger):
+                    new_sid = exchanger(q_tok)
+                    if new_sid:
+                        cookie_val = f"panel_session={new_sid}; Path=/; HttpOnly; SameSite=Strict"
+                        self.send_response(302)
+                        self.send_header("Location", parsed.path)
+                        self.send_header("Set-Cookie", cookie_val)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                page_state = dict(handlers.state())
+                if not self._auth_ok():
+                    page_state["support_code"] = ""
+                self._send(200, render_html(page_state),
+                           "text/html; charset=utf-8", extra_headers=extra)
             elif parsed.path == "/healthz":
                 # 1.2.5 round-11 (GPT review item 8-C): the readiness marker
                 # carries a per-launch ``instance`` token; /healthz echoes it
@@ -1938,8 +2316,10 @@ def serve_in_thread(layout, channels, *, host="127.0.0.1", port=None, **kw):
     thread = threading.Thread(target=server.serve_forever, daemon=True,
                               name="winport-panel")
     thread.start()
-    return {"server": server, "thread": thread,
-            "url": panel_url(server.server_address)}
+    base_url = panel_url(server.server_address)
+    boot_url = f"{base_url}?{urlencode({'token': _handlers.issue_boot_token()})}"
+    return {"server": server, "thread": thread, "handlers": _handlers,
+            "url": boot_url, "base_url": base_url}
 
 
 def panel_url(address) -> str:

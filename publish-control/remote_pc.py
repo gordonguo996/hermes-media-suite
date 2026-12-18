@@ -8,9 +8,9 @@ r"""Operator CLI for the customer-machine remote channel.
   python3 remote_pc.py ls    --customer c_xxxx --path C:/Users
   python3 remote_pc.py ops   --customer c_xxxx
 """
-import argparse, base64, json, os, sqlite3, sys, time, urllib.request
+import argparse, base64, contextlib, json, os, sqlite3, sys, time, urllib.parse, urllib.request
 
-BASE = os.environ.get("CONTROL_URL", "http://127.0.0.1:18977").rstrip("/")
+BASE = os.environ.get("CONTROL_URL", f"http://127.0.0.1:{os.environ.get('CONTROL_PORT', '8899')}").rstrip("/")
 ROOT = os.environ.get(
     "PUBLISH_CONTROL_HOME",
     "/home/ubuntu/workflow/projects/publish_control",
@@ -19,10 +19,26 @@ ENV = os.path.join(ROOT, ".env")
 DB = os.path.join(ROOT, "control.db")
 
 
+def _connect_sqlite_ro(db_path=DB):
+    p = os.path.abspath(db_path)
+    if os.name == "nt":
+        p = "/" + p.replace("\\", "/").lstrip("/")
+        safe = "/:@"
+    else:
+        safe = "/@"
+    uri = f"file:{urllib.parse.quote(p, safe=safe)}?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
 def admin_token():
-    for line in open(ENV, encoding="utf-8"):
-        if line.startswith("CONTROL_ADMIN_TOKEN="):
-            return line.split("=", 1)[1].strip()
+    tok = os.environ.get("CONTROL_ADMIN_TOKEN", "").strip()
+    if tok:
+        return tok
+    if os.path.exists(ENV):
+        with open(ENV, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("CONTROL_ADMIN_TOKEN="):
+                    return line.split("=", 1)[1].strip()
     raise SystemExit("no admin token")
 
 
@@ -45,8 +61,9 @@ def enqueue(customer, op, args, device=""):
 def wait(op_id, timeout=90):
     end = time.time() + timeout
     while time.time() < end:
-        row = sqlite3.connect(DB).execute(
-            "select status,result from remote_ops where id=?", (op_id,)).fetchone()
+        with contextlib.closing(_connect_sqlite_ro()) as conn:
+            row = conn.execute(
+                "select status,result from remote_ops where id=?", (op_id,)).fetchone()
         if row and row[0] in ("done", "failed"):
             return row[0], json.loads(row[1] or "{}")
         time.sleep(1)
@@ -69,9 +86,10 @@ def main():
         extra = extra[1:]
 
     if ns.op == "ops":
-        rows = sqlite3.connect(DB).execute(
-            "select id,op,status,created from remote_ops where customer_id=?"
-            " order by created desc limit 20", (ns.customer,)).fetchall()
+        with contextlib.closing(_connect_sqlite_ro()) as conn:
+            rows = conn.execute(
+                "select id,op,status,created from remote_ops where customer_id=?"
+                " order by created desc limit 20", (ns.customer,)).fetchall()
         for r in rows:
             print(r[0], r[1], r[2], time.strftime("%H:%M:%S", time.localtime(r[3])))
         return

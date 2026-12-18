@@ -150,7 +150,8 @@ REPUBLISH_FILE = os.environ.get("BOT_REPUBLISH_FILE") or os.path.join(BASE, "rep
 REPUBLISH_TTL_SECONDS = 8 * 60
 
 TOPIC_STATE_FILE = os.environ.get("BOT_TOPIC_STATE") or os.path.join(BASE, "topic_state.json")
-PENDING_FILE = os.environ.get("BOT_PENDING_FILE") or "/tmp/bot_pending.json"
+PENDING_LOCK = threading.RLock()
+PENDING_FILE = os.environ.get("BOT_PENDING_FILE") or os.path.join(BASE, "run", "bot_pending.json")
 PENDING_TTL_SECONDS = 30 * 60
 BATCH_DIR = os.environ.get("BOT_BATCH_DIR") or os.path.join(BASE, "batches")
 BATCH_TTL_SECONDS = PENDING_TTL_SECONDS
@@ -620,10 +621,10 @@ def send_star_choice_card(chat_id):
             {"tag": "action", "actions": [
                 {"tag": "button", "type": "default",
                  "text": {"tag": "plain_text", "content": "\u666e\u901a\u53d1\u5e03"},
-                 "value": {"act": "publish_mode", "mode": "normal"}},
+                 "value": {"act": "publish_mode", "mode": "normal", "chat_id": chat_id}},
                 {"tag": "button", "type": "primary",
                  "text": {"tag": "plain_text", "content": "\u661f\u56fe\u4efb\u52a1"},
-                 "value": {"act": "publish_mode", "mode": "xingtu"}},
+                 "value": {"act": "publish_mode", "mode": "xingtu", "chat_id": chat_id}},
             ]},
         ],
     }
@@ -644,10 +645,10 @@ def send_xingtu_match_card(chat_id, task_name):
                 {"tag": "button", "type": "primary",
                  "text": {"tag": "plain_text", "content": "\u5bf9\uff0c\u5c31\u5b83"},
                  "value": {"act": "xingtu_task_confirm",
-                           "task_name": task_name}},
+                           "task_name": task_name, "chat_id": chat_id}},
                 {"tag": "button", "type": "default",
                  "text": {"tag": "plain_text", "content": "\u624b\u52a8\u6539\u4efb\u52a1\u540d"},
-                 "value": {"act": "xingtu_task_manual"}},
+                 "value": {"act": "xingtu_task_manual", "chat_id": chat_id}},
             ]},
             {"tag": "note", "elements": [{"tag": "plain_text",
              "content": "\u4efb\u52a1\u5728\u6296\u97f3\u53d1\u5e03\u9875\u5185\u9009\u62e9\uff0c"
@@ -1087,68 +1088,50 @@ def _publish_mode_line(result, plan=None):
 
 
 def _ledger_auto_clear_source(data_root=None):
-    """Remote Python source that deletes only UNKNOWN / SUBMIT_INTENT rows.
-
-    Without ``data_root`` the client resolves its own data directory, exactly
-    like the publish CLI.  A caller-supplied root is only used for a bound
-    customer directory.
-    """
+    """Remote Python source delegating ledger unblock to named_ops.ledger_unblock."""
     source = r'''
 import json, os, sys
 __ROOT_SETUP__
 try:
+    from agent.winport import named_ops as _nops
     from agent.winport.paths import Layout
-    path = str(Layout().stage2_ledger)
+    layout = Layout()
+    if hasattr(_nops, "ledger_unblock"):
+        info = _nops.ledger_unblock(layout)
+    elif hasattr(_nops, "run_named_op"):
+        info = _nops.run_named_op("ledger-unblock", {}, layout=layout)
+    else:
+        raise RuntimeError("named_ops.ledger_unblock unavailable")
+    if not isinstance(info, dict):
+        raise RuntimeError("ledger_unblock returned invalid shape")
+    info.setdefault("removed", {})
+    info.setdefault("path", "")
+    print(json.dumps(info, ensure_ascii=True, sort_keys=True))
 except Exception as exc:
     print(json.dumps({"ok": False, "path": "", "removed": {},
-                      "error": "client layout unavailable: %s" % exc},
+                      "error": "ledger unblock unavailable: %s" % exc},
                      ensure_ascii=True, sort_keys=True))
-    raise SystemExit(0)
-if not os.path.exists(path):
-    print(json.dumps({"ok": True, "path": path, "removed": {},
-                      "backup": None}, ensure_ascii=True, sort_keys=True))
-    raise SystemExit(0)
-try:
-    from agent.winport.stage2_ledger import Stage2Ledger, UNKNOWN, SUBMIT_INTENT, RESERVED
-except Exception as exc:
-    print(json.dumps({"ok": False, "path": path, "removed": {},
-                      "error": "ledger module unavailable: %s" % exc},
-                     ensure_ascii=True, sort_keys=True))
-    raise SystemExit(0)
-ledger = Stage2Ledger(path)
-with ledger.locked():
-    entries = ledger.data.get("entries") or {}
-    removed = {}
-    for key, entry in list(entries.items()):
-        state = (entry or {}).get("state")
-        if state == RESERVED:
-            removed[key] = state
-    backup = None
-    if removed:
-        backup = ledger.backup("bot auto unblock")
-        for key in removed:
-            entries.pop(key, None)
-        ledger.save()
-print(json.dumps({"ok": True, "path": path, "removed": removed,
-                  "backup": str(backup) if backup else None},
-                 ensure_ascii=True, sort_keys=True))
 '''
     setup = ""
     if data_root:
+        root_str = str(data_root)
+        sys_str = ntpath.join(root_str, "system") if ("\\" in root_str or ":" in root_str) else os.path.join(root_str, "system")
         setup = ("os.environ[\"WINPORT_DATA\"] = %s\n"
-                 % json.dumps(str(data_root)))
+                 "os.environ[\"WINPORT_SYSTEM\"] = %s\n"
+                 % (json.dumps(root_str), json.dumps(sys_str)))
     return source.replace("__ROOT_SETUP__", setup)
 
 
 def clear_client_ledger_blocks(customer_id=None):
-    """Remove stale UNKNOWN / SUBMIT_INTENT rows from the client ledger."""
+    """Remove verified-dead stale RESERVED rows via named_ops.ledger_unblock."""
     custom = str(customer_id or DEFAULT_CUSTOMER_ID) != DEFAULT_CUSTOMER_ID
     root = customer_data_root(customer_id) if custom else None
     env = None
     if custom:
+        sys_dir = ntpath.join(root, "system") if ("\\" in str(root) or ":" in str(root)) else os.path.join(root, "system")
         env = {"WINPORT_DATA": root,
-               "WINPORT_SYSTEM": os.path.join(root, "system")}
-    if _use_named_ops():
+               "WINPORT_SYSTEM": sys_dir}
+    if _use_named_ops() and not custom:
         info = _client_named_op("ledger-unblock", timeout=60)
         if not info.get("ok"):
             return {"ok": False, "removed": {}, "path": "",
@@ -1686,13 +1669,12 @@ def _plan_make_args(files, topics_text="", title="", xingtu_task=None,
                     batch_id=None, item_topics=None):
     args = {"files": [item["path"] for item in _file_entries(files)],
             "topics": topics_text, "env_id": str(PUBLISH_ENV or "env_1"),
-            "default_title": DEFAULT_PUBLISH_TITLE}
+            "default_title": DEFAULT_PUBLISH_TITLE,
+            "batch_id": str(batch_id or new_batch_id())}
     if title:
         args["title"] = title
     if xingtu_task:
         args["xingtu_task"] = xingtu_task
-    if batch_id:
-        args["batch_id"] = str(batch_id)
     if item_topics is not None:
         args["item_topics"] = [list(v or []) for v in item_topics]
     return args
@@ -2440,14 +2422,16 @@ def run_cli(args, timeout=115, customer_id=None):
 
 def newest_report(customer_id=None):
     base = customer_data_root(customer_id)
-    out = run_on_client(
-        'import os,glob\\n'
-        'r=r"%s"\\n'
-        'fs=[]\\n'
-        'for p in glob.glob(os.path.join(r,"out","**","*.xlsx"),recursive=True)+glob.glob(os.path.join(r,"**","*.xlsx"),recursive=True):\\n'
-        '    fs.append((os.path.getmtime(p),p))\\n'
-        'fs.sort(reverse=True)\\n'
-        'print(fs[0][1] if fs else "")' % base.replace("\\","\\\\"))
+    code = (
+        'import os,glob\n'
+        'r=%s\n'
+        'fs=[]\n'
+        'for p in glob.glob(os.path.join(r,"out","**","*.xlsx"),recursive=True)+glob.glob(os.path.join(r,"**","*.xlsx"),recursive=True):\n'
+        '    fs.append((os.path.getmtime(p),p))\n'
+        'fs.sort(reverse=True)\n'
+        'print(fs[0][1] if fs else "")'
+    ) % json.dumps(str(base))
+    out = run_on_client(code)
     return out.strip().splitlines()[-1] if out.strip() else ""
 
 
@@ -2467,24 +2451,45 @@ def send_local_file(chat_id, path):
 
 def send_file(chat_id, path):
     """\u628a\u5ba2\u6237\u673a\u4e0a\u7684\u6587\u4ef6\u8bfb\u56de\u6765\u53d1\u7ed9\u7528\u6237"""
-    import base64, urllib.request
+    import base64, ntpath, tempfile
     raw = None
     if os.path.exists(path):
-        raw = open(path, "rb").read()
-    b64 = "" if raw is not None else (
-        run_on_client('import base64;print(base64.b64encode(open(r"%s","rb").read()).decode())' % path, timeout=120).strip()
-        .splitlines()[-1] if run_on_client('import base64;print(base64.b64encode(open(r"%s","rb").read()).decode())' % path, timeout=120).strip() else "")
-    if b64:
+        with open(path, "rb") as f:
+            raw = f.read()
+    elif "_read_client_bytes" in globals():
+        raw = _read_client_bytes(path)
+    else:
+        code = (
+            "import base64,os,sys;p=%s;"
+            "sys.stdout.write('B64:'+base64.b64encode(open(p,'rb').read()).decode() if os.path.isfile(p) else '')"
+        ) % json.dumps(path)
+        out = (run_on_client(code, timeout=120) or "").strip()
+        for line in reversed(out.splitlines()):
+            if line.startswith("B64:"):
+                try:
+                    raw = base64.b64decode(line[4:], validate=True)
+                except Exception:
+                    raw = None
+                break
+    if not raw:
         reply(chat_id, "\u6ca1\u627e\u5230\u751f\u6210\u7684\u8868\u683c\u6587\u4ef6\u3002")
         return
-    if raw is None:
-        raw = base64.b64decode(b64)
-    name = os.path.basename(path)
-    tmp = os.path.join("/tmp", name)
-    open(tmp, "wb").write(raw)
+    name = ntpath.basename(path) or "report.xlsx"
     from lark_oapi.api.im.v1 import CreateFileRequestBody, CreateFileRequest, CreateMessageRequestBody, CreateMessageRequest
-    fb = CreateFileRequestBody.builder().file_type("xlsx").file_name(name).file(open(tmp, "rb")).build()
-    fr = client.im.v1.file.create(CreateFileRequest.builder().request_body(fb).build())
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
+            tf.write(raw)
+            tmp = tf.name
+        with open(tmp, "rb") as f:
+            fb = CreateFileRequestBody.builder().file_type("xlsx").file_name(name).file(f).build()
+            fr = client.im.v1.file.create(CreateFileRequest.builder().request_body(fb).build())
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     if not fr.success():
         reply(chat_id, "\u8868\u683c\u4e0a\u4f20\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\uff1b\u5982\u4ecd\u5931\u8d25\u8bf7\u8054\u7cfb\u7ba1\u7406\u5458\u3002")
         return
@@ -2580,15 +2585,16 @@ def reply(chat_id, text, *, message_id=None):
     raise last
 
 LLM_MODEL = os.environ.get("LLM_MODEL", "deepseek-flash")
-LLM_KEY = ""
-try:
-    import re as _re
-    _cfg = open(HERMES_CONFIG, encoding="utf-8").read()
-    _m = _re.search(r"api_key:\s*(sk-[A-Za-z0-9]+)", _cfg)
-    if _m:
-        LLM_KEY = _m.group(1)
-except Exception:
-    pass
+LLM_KEY = (os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+if not LLM_KEY:
+    try:
+        import re as _re
+        _cfg = open(HERMES_CONFIG, encoding="utf-8").read()
+        _m = _re.search(r"""api_key:\s*["']?(sk-[A-Za-z0-9_-]+)["']?""", _cfg)
+        if _m:
+            LLM_KEY = _m.group(1)
+    except Exception:
+        pass
 
 ACTIONS = {"collect": "4", "report": "5", "status": "6",
            "publish": "1", "reschedule": "2", "pause": "3"}
@@ -2692,6 +2698,8 @@ def exec_shell(command, timeout=90, shell="powershell"):
 
 
 def ensure_browser(env="env_2", port=9225):
+    safe_port = int(port)
+    safe_env = re.sub(r"[^A-Za-z0-9_-]", "", str(env or "env_2")) or "env_2"
     ps = r"""
 $u='http://127.0.0.1:__PORT__/json/version'
 try { Invoke-WebRequest -UseBasicParsing $u -TimeoutSec 2 | Out-Null; Write-Output 'ALREADY'; exit 0 } catch {}
@@ -2700,7 +2708,7 @@ $chrome=Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'
 $c='"' + $chrome + '" --remote-debugging-port=__PORT__ --user-data-dir="' + $prof + '" --no-first-run --no-default-browser-check about:blank'
 Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$c} | Out-Null
 for($i=0;$i -lt 25;$i++){ Start-Sleep -Seconds 1; try { Invoke-WebRequest -UseBasicParsing $u -TimeoutSec 2 | Out-Null; Write-Output 'CDP_UP'; break } catch {} }
-""".replace("__PORT__", str(port)).replace("__ENV__", env)
+""".replace("__PORT__", str(safe_port)).replace("__ENV__", safe_env)
     return exec_shell(ps, timeout=90)
 
 
@@ -2727,7 +2735,7 @@ def _fetch_client_files(run, pattern, timeout=100):
                 return ln[len(tag):]
         return ""
     listing = ('import base64,glob,json,os;print("FILES:"+base64.b64encode(json.dumps('
-               '[f for f in sorted(glob.glob(r"%s"))]).encode()).decode())') % pattern
+               '[f for f in sorted(glob.glob(%s))]).encode()).decode())') % json.dumps(str(pattern))
     raw = _marked(run(listing, timeout=timeout), "FILES:")
     try:
         names = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else []
@@ -2735,8 +2743,8 @@ def _fetch_client_files(run, pattern, timeout=100):
         names = []
     files = []
     for remote in names:
-        code = ('import base64;print("DATA:"+base64.b64encode(open(r"%s","rb").read()).decode())'
-                % remote)
+        code = ('import base64;print("DATA:"+base64.b64encode(open(%s,"rb").read()).decode())'
+                % json.dumps(str(remote)))
         data = _marked(run(code, timeout=timeout), "DATA:")
         if not data:
             continue
@@ -2874,7 +2882,18 @@ def show_tasks(chat_id):
 
 
 PLAN_MAKER = r"""
-import os,glob,hashlib,json,datetime,random
+import os,re,glob,hashlib,json,datetime,random
+DEFAULT_PUBLISH_TITLE=(os.environ.get("PUBLISH_DEFAULT_TITLE") or "\u706b\u9f99\u6f2b\u5267\u514d\u8d39\u770b").strip()[:30]
+def clamp_publish_title(text,limit=30):
+    value=re.sub(r"\s+"," ",str(text or "")).strip()
+    if len(value)>limit:
+        value=value[:limit].rstrip("\uff0c,\u3002.\u3001;\uff1b:\uff1a!\uff01?\uff1f~\uff5e-\u2014_ ")
+    return value
+def title_from_file(path):
+    base=os.path.splitext(os.path.basename(str(path or "")))[0].strip()
+    if not base or re.fullmatch(r"[0-9a-fA-F]{16,64}",base) or not re.search(r"[\u4e00-\u9fff]",base) or len(base)>30:
+        return DEFAULT_PUBLISH_TITLE
+    return clamp_publish_title(base) or DEFAULT_PUBLISH_TITLE
 base=(os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"))+r"\HuolongAgent\publish-worker"
 base=os.environ.get("BT_WORKER_BASE") or base
 inbox=os.path.join(base,"inbox")
@@ -2961,14 +2980,13 @@ for i,f in enumerate(vids):
         if xingtu_task.get("order_id"):
             plan["order_id"]=xingtu_task["order_id"]
         plan["xingtu_task"]=dict(xingtu_task)
+    d=os.path.join(base,"run","batches",batch_id or plan_id,"item_%02d"%(i+1))
+    os.makedirs(d,exist_ok=True)
+    p=os.path.join(d,"plan.json")
     if batch:
-        d=os.path.join(base,"run","batches",batch_id,"item_%02d"%(i+1))
-        os.makedirs(d,exist_ok=True)
-        p=os.path.join(d,"plan.json")
         preview=os.path.join(d,"preview.json")
         preview_md=os.path.join(d,"preview.md")
     else:
-        p=os.path.join(base,"run","plan_bot.json")
         preview=""; preview_md=""
     open(p,"w",encoding="utf-8").write(json.dumps(plan,ensure_ascii=False,indent=1))
     items.append({"index":i+1,"plan":p,"plan_id":plan_id,"title":title,"file":f,"name":os.path.basename(f),"at":sched,"sha256":h[:12],"content_hash":ch,"topics":use_topics,"preview":preview,"preview_md":preview_md,"account":account_name,"publish_mode":publish_mode,"xingtu_task":dict(xingtu_task) if xingtu_task else None})
@@ -2988,6 +3006,124 @@ def _publish_title(text):
     return re.sub(r"\s+", " ", raw).strip()
 
 
+def _write_json_atomic(path, payload):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp = "%s.%s.tmp" % (path, os.urandom(6).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _pending_chat_dir(chat_id):
+    safe_chat = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(chat_id or "default")).strip("._") or "default"
+    return os.path.join(PENDING_FILE + ".d", safe_chat)
+
+
+def _save_pending_publish(chat_id, plan, preview, token, batch_id=""):
+    import time
+    now = time.time()
+    raw_id = str(batch_id or "").strip() or os.urandom(8).hex()
+    pending_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("._") or os.urandom(8).hex()
+    record = {
+        "plan": plan,
+        "preview": preview,
+        "token": token,
+        "chat_id": str(chat_id or ""),
+        "pending_id": pending_id,
+        "saved_at": now,
+    }
+    with PENDING_LOCK:
+        chat_dir = _pending_chat_dir(chat_id)
+        os.makedirs(chat_dir, mode=0o700, exist_ok=True)
+        try:
+            for name in os.listdir(chat_dir):
+                fp = os.path.join(chat_dir, name)
+                if name.endswith(".json") and (now - os.path.getmtime(fp)) > PENDING_TTL_SECONDS:
+                    os.unlink(fp)
+        except OSError:
+            pass
+        _write_json_atomic(os.path.join(chat_dir, "%s.json" % pending_id), record)
+        _write_json_atomic(os.path.join(chat_dir, "latest.json"), record)
+    return pending_id
+
+
+def _consume_pending_for_chat(chat_id, pending_id=""):
+    now = time.time()
+    chat_str = str(chat_id or "")
+    if not chat_str:
+        return None
+    clean_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(pending_id or "")).strip("._")
+    with PENDING_LOCK:
+        chat_dir = _pending_chat_dir(chat_str)
+        cand = os.path.join(chat_dir, ("%s.json" % clean_id) if clean_id else "latest.json")
+        if os.path.isfile(cand):
+            try:
+                with open(cand, encoding="utf-8") as fh:
+                    st = json.load(fh)
+            except Exception:
+                return None
+            if not isinstance(st, dict) or str(st.get("chat_id") or "") != chat_str:
+                return None
+            pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(st.get("pending_id") or clean_id)).strip("._")
+            def _cleanup():
+                for p in (cand, os.path.join(chat_dir, "%s.json" % pid) if pid else ""):
+                    if p and os.path.isfile(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+                latest_fp = os.path.join(chat_dir, "latest.json")
+                if os.path.isfile(latest_fp):
+                    try:
+                        with open(latest_fp, encoding="utf-8") as lfh:
+                            lst = json.load(lfh)
+                        if not pid or lst.get("pending_id") == pid:
+                            os.unlink(latest_fp)
+                    except Exception:
+                        pass
+            try:
+                saved_at = float(st.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                saved_at = 0.0
+            if saved_at <= 0 or (now - saved_at) > PENDING_TTL_SECONDS:
+                _cleanup()
+                return None
+            _cleanup()
+            return st
+        if not clean_id and os.path.isfile(PENDING_FILE):
+            try:
+                with open(PENDING_FILE, encoding="utf-8") as fh:
+                    st = json.load(fh)
+            except Exception:
+                return None
+            if not isinstance(st, dict) or str(st.get("chat_id") or "") != chat_str:
+                return None
+            try:
+                saved_at = float(st.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                saved_at = 0.0
+            try:
+                os.unlink(PENDING_FILE)
+            except OSError:
+                pass
+            if saved_at > 0 and (now - saved_at) <= PENDING_TTL_SECONDS:
+                return st
+        return None
+
+
+def _activate_pending_for_chat(chat_id, pending_id=""):
+    return _consume_pending_for_chat(chat_id, pending_id)
+
+
 def do_publish(chat_id, text, topics=None, files=None, xingtu_task=None):
     if topics is None:
         request_topics(chat_id, text, files=files)
@@ -2999,8 +3135,16 @@ def do_publish(chat_id, text, topics=None, files=None, xingtu_task=None):
     # \u5ba2\u6237\u673a /exec \u4e0d\u8bfb\u53d6 payload["env"]\uff0c\u73af\u5883\u53d8\u91cf\u5fc5\u987b\u4f5c\u4e3a\u524d\u7f6e\u884c\u6ce8\u5165\u4ee3\u7801\uff1b
     # \u4e2d\u6587\u5b57\u9762\u91cf\u7edf\u4e00\u8f6c\u4e49\u6210 \uXXXX\uff0c\u907f\u514d Windows ANSI \u4f20\u53c2\u4e71\u7801\u3002
     if _use_named_ops():
+        single_batch_id = new_batch_id()
         info = _client_named_op("plan-make", _plan_make_args(
-            files, " ".join(topics or []), title, xingtu_task), timeout=90)
+            files, " ".join(topics or []), title, xingtu_task,
+            batch_id=single_batch_id), timeout=90)
+        if isinstance(info, dict) and info.get("ok"):
+            items_res = info.get("items") or []
+            if items_res and isinstance(items_res[0], dict) and items_res[0].get("plan"):
+                info["plan"] = items_res[0]["plan"]
+            info["batch"] = len(items_res) > 1
+            info.setdefault("batch_id", single_batch_id)
         if info.get("transport_error"):
             reply(chat_id, _error_message(
                 "\u751f\u6210\u53d1\u5e03\u8ba1\u5212\u5931\u8d25\uff1a", info.get("err"),
@@ -3044,9 +3188,9 @@ def do_publish(chat_id, text, topics=None, files=None, xingtu_task=None):
             "\u6821\u9a8c\u6ca1\u8fc7\uff1a", detail or err,
             "\u8bf7\u68c0\u67e5\u6807\u9898\u3001\u8bdd\u9898\u548c\u53d1\u5e03\u65f6\u95f4\u3002"))
         return
-    with open(PENDING_FILE, "w", encoding="utf-8") as fh:
-        json.dump({"plan": plan, "preview": pv.get("json"),
-                   "token": pv.get("confirm_token")}, fh, ensure_ascii=False)
+    pending_id = _save_pending_publish(
+        chat_id, plan, pv.get("json"), pv.get("confirm_token"),
+        batch_id=info.get("batch_id") or "")
     publish_info = {
         "file": info.get("file") or "",
         "account": info.get("account") or "",
@@ -3054,6 +3198,7 @@ def do_publish(chat_id, text, topics=None, files=None, xingtu_task=None):
         "topics": list(info.get("topics") or []),
         "mode": info.get("publish_mode") or ("xingtu" if xingtu_task else "normal"),
         "xingtu_task": info.get("xingtu_task") or xingtu_task,
+        "pending_id": pending_id,
     }
     if not send_confirm_card(chat_id, info.get("title") or "\u7d20\u6750",
                              info.get("at") or "", publish_info=publish_info):
@@ -3669,6 +3814,15 @@ def send_confirm_card(chat_id, title, when, id_type="chat_id", batch=None,
                       publish_info=None):
     card = build_confirm_card(title, when, batch=batch,
                               publish_info=publish_info)
+    pending_id = (publish_info.get("pending_id") or "") if isinstance(publish_info, dict) else ""
+    if id_type == "chat_id" and chat_id:
+        for el in card.get("elements") or []:
+            if el.get("tag") == "action":
+                for action in el.get("actions") or []:
+                    if isinstance(action.get("value"), dict):
+                        action["value"].setdefault("chat_id", chat_id)
+                        if pending_id and not batch:
+                            action["value"].setdefault("pending_id", pending_id)
     from lark_oapi.api.im.v1 import CreateMessageRequestBody, CreateMessageRequest
     body = CreateMessageRequestBody.builder().receive_id(chat_id).msg_type("interactive") \
         .content(json.dumps(card, ensure_ascii=False)).build()
@@ -3681,6 +3835,31 @@ def send_confirm_card(chat_id, title, when, id_type="chat_id", batch=None,
         return False
 
 
+_CARD_ACTION_LOCK = threading.Lock()
+_CARD_ACTION_SEEN = {}
+
+
+def _claim_card_action(data, ev):
+    import time
+    header = getattr(data, "header", None)
+    key = (getattr(header, "event_id", None) if header else None) or getattr(ev, "token", None) or ""
+    if not key:
+        return False
+    now = time.monotonic()
+    with _CARD_ACTION_LOCK:
+        if len(_CARD_ACTION_SEEN) > 512:
+            cutoff = now - 600.0
+            for k in [k for k, ts in _CARD_ACTION_SEEN.items() if ts < cutoff]:
+                _CARD_ACTION_SEEN.pop(k, None)
+            if len(_CARD_ACTION_SEEN) > 2048:
+                _CARD_ACTION_SEEN.pop(next(iter(_CARD_ACTION_SEEN)), None)
+        ts = _CARD_ACTION_SEEN.get(key)
+        if ts is not None and now - ts < 600.0:
+            return False
+        _CARD_ACTION_SEEN[key] = now
+        return True
+
+
 def on_card_action(data):
     try:
         ev = data.event
@@ -3688,8 +3867,32 @@ def on_card_action(data):
         chat_id = (ev.context.open_chat_id if ev.context else "") or ""
     except Exception:
         return None
+    if not isinstance(value, dict) or not chat_id:
+        return None
+    if not _claim_card_action(data, ev):
+        return None
     act = value.get("act") or ""
-    if value.get("op") == "cancel_batch":
+    op = value.get("op") or ""
+    if MULTITENANT and op != "cancel_batch" and act not in ("mt_approve", "mt_cancel"):
+        return None
+    card_chat_id = value.get("chat_id") or ""
+    if not card_chat_id:
+        reply(chat_id, "该卡片缺少会话信息，请重新生成确认卡。")
+        return None
+    if card_chat_id != chat_id:
+        reply(chat_id, "该卡片不属于当前会话，请在原会话中操作。")
+        return None
+    consumed_pending = None
+    if not MULTITENANT and act == "approve" and not value.get("batch_id"):
+        pid = value.get("pending_id") or ""
+        if not pid:
+            reply(chat_id, "该卡片缺少待确认标识，请重新生成确认卡。")
+            return None
+        consumed_pending = _consume_pending_for_chat(chat_id, pid)
+        if not consumed_pending:
+            reply(chat_id, "未找到当前会话待确认的发布计划或计划已过期，请重新发起发布。")
+            return None
+    if op == "cancel_batch":
         batch_id = value.get("batch_id")
         if batch_id and MULTITENANT:
             cancel_mt_batch(chat_id, batch_id)
@@ -3728,14 +3931,12 @@ def on_card_action(data):
         threading.Thread(target=do_confirm_batch,
                          args=(chat_id, batch_id), daemon=True).start()
     else:
-        threading.Thread(target=do_confirm, args=(chat_id,), daemon=True).start()
+        threading.Thread(target=do_confirm, args=(chat_id, "", consumed_pending), daemon=True).start()
     return None
 
-def do_confirm(chat_id):
-    try:
-        with open(PENDING_FILE, encoding="utf-8") as fh:
-            st = json.load(fh)
-    except Exception:
+def do_confirm(chat_id, pending_id="", pending_record=None):
+    st = pending_record if isinstance(pending_record, dict) else _consume_pending_for_chat(chat_id, pending_id)
+    if not st or str(st.get("chat_id") or "") != str(chat_id or ""):
         reply(chat_id, "\u6ca1\u6709\u5f85\u786e\u8ba4\u7684\u53d1\u5e03\u3002\u5148\u53d1\u300c\u53d1\u5e03\u300d\u751f\u6210\u3002"); return
     if _legacy_publish_blocked(chat_id):
         reply(chat_id, "\u8be5\u5ba2\u6237\u5df2\u542f\u7528\u591a\u8bbe\u5907\u7ed1\u5b9a\uff0c\u65e7\u7684\u786e\u8ba4\u6d41\u7a0b\u65e0\u6cd5\u786e\u5b9a\u76ee\u6807\u673a\u5668\uff1b\u672c\u6b21\u672a\u786e\u8ba4\uff0c\u8bf7\u91cd\u65b0\u53d1\u300c\u53d1\u5e03\u300d\u3002")
@@ -4027,42 +4228,32 @@ def _mt_batch_path(batch_id):
     return os.path.join(MT_BATCH_DIR, value + ".json")
 
 
-def save_mt_batch(state):
-    path = _mt_batch_path((state or {}).get("batch_id"))
-    if not path:
-        raise ValueError("bad mt batch id")
-    with MT_BATCH_LOCK:
-        os.makedirs(MT_BATCH_DIR, exist_ok=True)
+def mt_batch_lock_path(path_or_batch_id, batch_dir=None):
+    p = str(path_or_batch_id or "")
+    if not p.endswith(".json"):
+        p = os.path.join(batch_dir or MT_BATCH_DIR, p + ".json")
+    return p + ".lock"
 
-        def _atomic_json(target, value):
-            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".",
-                                       suffix=".tmp", dir=os.path.dirname(target))
+
+def _mt_batch_flock(path):
+    import contextlib, fcntl
+    @contextlib.contextmanager
+    def _ctx():
+        lock_path = mt_batch_lock_path(path)
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            yield
+        finally:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(value, fh, ensure_ascii=False, indent=1)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, target)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
-
-        old = load_mt_batch(state.get("batch_id"))
-        if (old and old.get("cancel_requested")) or _mt_is_cancelled(state):
-            _mt_cancel_state(state)
-        _atomic_json(path, state)
-        latest = os.path.join(
-            MT_BATCH_DIR, "latest_" + _mt_chat_key(state.get("chat_id")) + ".json")
-        _atomic_json(latest, {"batch_id": state.get("batch_id"),
-                              "updated_at": time.time()})
-    return path
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(lfd)
+    return _ctx()
 
 
-def load_mt_batch(batch_id):
-    path = _mt_batch_path(batch_id)
+def _read_mt_batch_unlocked(path):
     if not path or not os.path.exists(path):
         return None
     try:
@@ -4071,6 +4262,72 @@ def load_mt_batch(batch_id):
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def save_mt_batch(state):
+    path = _mt_batch_path((state or {}).get("batch_id"))
+    if not path:
+        raise ValueError("bad mt batch id")
+    with MT_BATCH_LOCK:
+        with _mt_batch_flock(path):
+            def _atomic_json(target, value):
+                fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".",
+                                           suffix=".tmp", dir=os.path.dirname(target))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(value, fh, ensure_ascii=False, indent=1)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, target)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+
+            old = _read_mt_batch_unlocked(path)
+            old_seq = 0
+            if isinstance(old, dict):
+                old_seq = int(old.get("storage_seq") or 0)
+                base_seq = state.get("_base_storage_seq")
+                if base_seq is None and "storage_seq" in state:
+                    base_seq = state.get("storage_seq")
+                if int(base_seq if base_seq is not None else -1) != old_seq:
+                    raise MTBindingError("stale mt batch storage_seq: expected %s, got %s" % (old_seq, base_seq))
+                old_rev = int(old.get("draft_revision") or 0)
+                new_rev = int(state.get("draft_revision") or 0)
+                if new_rev < old_rev:
+                    raise MTBindingError("stale mt batch draft_revision")
+                if (old.get("cancel_requested")
+                        or str(old.get("status") or "") in ("cancelled", "cancelling")):
+                    _mt_cancel_state(state)
+            if _mt_is_cancelled(state):
+                _mt_cancel_state(state)
+            new_seq = old_seq + 1
+            to_write = dict(state)
+            to_write.pop("_base_storage_seq", None)
+            to_write["storage_seq"] = new_seq
+            _atomic_json(path, to_write)
+            state["storage_seq"] = new_seq
+            state["_base_storage_seq"] = new_seq
+            latest = os.path.join(
+                MT_BATCH_DIR, "latest_" + _mt_chat_key(state.get("chat_id")) + ".json")
+            _atomic_json(latest, {"batch_id": state.get("batch_id"),
+                                  "updated_at": time.time()})
+    return path
+
+
+def load_mt_batch(batch_id):
+    path = _mt_batch_path(batch_id)
+    if not path or not os.path.exists(path):
+        return None
+    with MT_BATCH_LOCK:
+        with _mt_batch_flock(path):
+            val = _read_mt_batch_unlocked(path)
+            if isinstance(val, dict):
+                val["_base_storage_seq"] = int(val.get("storage_seq") or 0)
+            return val
 
 
 def load_latest_mt_batch(chat_id):
@@ -4312,24 +4569,32 @@ def reconcile_interrupted_mt_batches():
             if not name.endswith(".json") or name.startswith("latest_"):
                 continue
             path = os.path.join(MT_BATCH_DIR, name)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    state = json.load(fh)
-            except Exception:
-                continue
+            state = load_mt_batch(name[:-5])
             if not isinstance(state, dict):
                 continue
             touched = _mt_is_cancelled(state)
             if touched:
                 _mt_cancel_state(state)
             had_inflight = False
+            reverted_queued = False
             for item in state.get("items") or []:
-                if str(item.get("status")) in ("dispatching", "dispatched"):
+                st = str(item.get("status") or "")
+                if st in ("dispatching", "dispatched") or (st == "queued" and item.get("command_id")):
                     item["status"] = "needs_reconcile"
                     item["error"] = "bot restarted during publish; verify manually"
                     item["reconciled_at"] = time.time()
                     touched = True
                     had_inflight = True
+                elif st == "queued" and not item.get("command_id"):
+                    item["status"] = "scheduled"
+                    item.pop("queued_at", None)
+                    item.pop("submitted_at", None)
+                    item.pop("queue_token", None)
+                    reverted_queued = True
+            if reverted_queued and not touched:
+                save_mt_batch(state)
+                changed.append(state.get("batch_id"))
+                continue
             if touched:
                 state["status"] = "needs_reconcile"
                 state["reason"] = "bot restarted with an in-flight MT publish"
@@ -4439,7 +4704,8 @@ def send_mt_confirm_card(chat_id, batch):
                           "digest": batch.get("confirmation_digest")}},
                 {"tag": "button", "type": "default",
                  "text": {"tag": "plain_text", "content": "\u53d6\u6d88\u5269\u4f59\u53d1\u5e03"},
-                 "value": {"act": "mt_cancel", "batch_id": batch.get("batch_id")}}]},
+                 "value": {"act": "mt_cancel", "batch_id": batch.get("batch_id"),
+                           "chat_id": chat_id}}]},
             {"tag": "note", "elements": [{"tag": "plain_text",
              "content": "\u70b9\u4e00\u6b21\u6309\u94ae\u5373\u6388\u6743\u672c\u6279\uff1b"
                         "\u6bcf\u6761\u4ecd\u5355\u72ec\u7b7e\u53d1\u51ed\u636e\uff1b30 \u5206\u949f\u5185\u6709\u6548"}]},
@@ -4864,13 +5130,13 @@ def _mt_reschedule_legacy(cid, item, plan_path, preview_path, schedule_at, devic
 
 
 def _mt_reschedule_item(chat_id, item, schedule_at, require_window=False,
-                        device_id=None):
+                        device_id=None, read_timeout=60):
     """Rewrite one plan and issue a preview/token for that exact final plan.
 
     The old preview is deleted on the client before dry-run.  A plan without
     matching preview/token is never left usable by the dispatcher.
     """
-    customer = lookup_customer(chat_id) or {}
+    customer = lookup_customer(chat_id, timeout=15) or {}
     cid = str(customer.get("customer_id") or "")
     if not cid:
         raise MTBindingError("会话未绑定客户")
@@ -4895,8 +5161,8 @@ def _mt_reschedule_item(chat_id, item, schedule_at, require_window=False,
             "重建计划/预览失败：%s"
             % _remote_result_detail(sentinel, "dry-run 未生成有效 preview"))
 
-    plan = _mt_read_client_json(cid, plan_path, device_id=device_id)
-    preview = _mt_read_client_json(cid, preview_path, device_id=device_id)
+    plan = _mt_read_client_json(cid, plan_path, timeout=read_timeout, device_id=device_id)
+    preview = _mt_read_client_json(cid, preview_path, timeout=read_timeout, device_id=device_id)
     plan_id = str(plan.get("plan_id") or "")
     content_hash = str((plan.get("compliance") or {}).get("content_hash") or "")
     canonical_hash = _mt_content_hash(plan)
@@ -4966,15 +5232,15 @@ def _mt_reschedule_item(chat_id, item, schedule_at, require_window=False,
     return item
 
 
-def _mt_validate_dispatch_binding(chat_id, item):
+def _mt_validate_dispatch_binding(chat_id, item, read_timeout=60):
     """Fail closed unless plan, preview, token and item metadata are identical."""
-    customer = lookup_customer(chat_id) or {}
+    customer = lookup_customer(chat_id, timeout=15) or {}
     cid = str(customer.get("customer_id") or "")
     if not cid:
         raise MTBindingError("会话未绑定客户")
     device_id = item.get("device_id")
-    plan = _mt_read_client_json(cid, item.get("plan_path"), device_id=device_id)
-    preview = _mt_read_client_json(cid, item.get("preview_path"), device_id=device_id)
+    plan = _mt_read_client_json(cid, item.get("plan_path"), timeout=read_timeout, device_id=device_id)
+    preview = _mt_read_client_json(cid, item.get("preview_path"), timeout=read_timeout, device_id=device_id)
     plan_id = str(plan.get("plan_id") or "")
     content_hash = str((plan.get("compliance") or {}).get("content_hash") or "")
     schedule_at = str(plan.get("schedule_at") or "")
@@ -5087,32 +5353,49 @@ def _mt_record_failure_locked(state, item, detail):
     save_mt_batch(state)
 
 
-def _dispatch_mt_item(chat_id, state, item):
-    """Atomically claim one item, then enqueue its matching receipt."""
+def _dispatch_mt_item(chat_id, state, item, expected_queue_token=None):
+    """Atomically claim one item, enqueue outside lock, then persist dispatched."""
+    batch_id = state.get("batch_id")
+    item_idx = item.get("index")
+    _mt_validate_dispatch_binding(chat_id, item)
     with MT_BATCH_LOCK:
-        current = load_mt_batch(state.get("batch_id")) or state
-        if _mt_is_cancelled(current) or state.get("cancel_requested") or chat_id in MT_CANCEL_SIGNALS:
+        current = load_mt_batch(batch_id) if batch_id else None
+        live_state = current or state
+        if _mt_is_cancelled(live_state) or state.get("cancel_requested") or chat_id in MT_CANCEL_SIGNALS:
             raise MTBindingError("batch cancelled; no dispatch")
-        current_item = next((i for i in current.get("items", [])
-                             if i.get("index") == item.get("index")), None)
-        if current_item and (current_item.get("command_id") or
-                             current_item.get("status") not in ("scheduled", "pending")):
+        current_item = next((i for i in (current.get("items") or [])
+                             if i.get("index") == item_idx), None) if current else None
+        if current_item is not None:
+            disk_status = str(current_item.get("status") or "")
+            if current_item.get("command_id"):
+                raise MTBindingError("\u6301\u4e45\u5316\u6761\u76ee\u72b6\u6001\u4e0d\u662f\u5f85\u4e0b\u53d1\uff1a\u5df2\u5360\u7528\u6216\u5df2\u7ed3\u675f")
+            if disk_status == "queued":
+                if not expected_queue_token or current_item.get("queue_token") != expected_queue_token:
+                    raise MTBindingError("\u6301\u4e45\u5316\u6761\u76ee\u72b6\u6001\u4e0d\u662f\u5f85\u4e0b\u53d1\uff1a\u5df2\u5360\u7528\u6216\u5df2\u7ed3\u675f")
+            elif disk_status not in ("scheduled", "pending") or expected_queue_token:
+                raise MTBindingError("\u6301\u4e45\u5316\u6761\u76ee\u72b6\u6001\u4e0d\u662f\u5f85\u4e0b\u53d1\uff1a\u5df2\u5360\u7528\u6216\u5df2\u7ed3\u675f")
+            current_item.update(item)
+            target_item = current_item
+        else:
+            target_item = item
+        mem_status = str(item.get("status") or "")
+        if item.get("command_id"):
             raise MTBindingError("\u6301\u4e45\u5316\u6761\u76ee\u72b6\u6001\u4e0d\u662f\u5f85\u4e0b\u53d1\uff1a\u5df2\u5360\u7528\u6216\u5df2\u7ed3\u675f")
-        if str(item.get("status")) not in ("scheduled", "pending"):
-            raise MTBindingError("条目状态不是待下发：%s" % item.get("status"))
-        if item.get("command_id") and str(item.get("status")) == "dispatching":
-            raise MTBindingError("该条目已有在途指令，需人工核对，禁止重发")
-        _mt_validate_dispatch_binding(chat_id, item)
-        if state.get("confirmation_digest") and _mt_contract_digest(state) != state["confirmation_digest"]:
+        if mem_status == "queued":
+            if not expected_queue_token or item.get("queue_token") != expected_queue_token:
+                raise MTBindingError("条目状态不是待下发：%s" % mem_status)
+        elif mem_status not in ("scheduled", "pending"):
+            raise MTBindingError("条目状态不是待下发：%s" % mem_status)
+        if live_state.get("confirmation_digest") and _mt_contract_digest(live_state) != live_state["confirmation_digest"]:
             raise MTBindingError("confirmed content changed; new confirmation required")
-        plan = item.get("plan_data") or {}
-        device_id = str(item.get("device_id") or state.get("device_id") or "")
-        legacy = bool(state.get("legacy") or item.get("legacy"))
+        plan = target_item.get("plan_data") or {}
+        device_id = str(target_item.get("device_id") or live_state.get("device_id") or "")
+        legacy = bool(live_state.get("legacy") or target_item.get("legacy"))
         if not device_id and not legacy:
             raise MTBindingError("条目缺少设备归属，禁止下发")
-        epoch = item.get("binding_epoch")
+        epoch = target_item.get("binding_epoch")
         if epoch is None:
-            epoch = state.get("binding_epoch")
+            epoch = live_state.get("binding_epoch")
         receipt = receipt_issue.issue_receipt(
             plan, _approver_id(chat_id), operation_mode="approved_publish",
             device_id=device_id or None,
@@ -5120,120 +5403,247 @@ def _dispatch_mt_item(chat_id, state, item):
         _mt_validate_receipt(plan, receipt)
         # Claim and durable stop share a lock; after this claim the one item is in flight.
         with MT_DIALOG_LOCK:
-            if chat_id in MT_CANCEL_SIGNALS or _mt_is_cancelled(state):
+            if chat_id in MT_CANCEL_SIGNALS or _mt_is_cancelled(live_state):
                 raise MTBindingError("cancel received before enqueue")
-            command_id = _mt_command_id(state, item)
-            item["command_id"] = command_id
-            item["status"] = "dispatching"
-            item["dispatch_attempt"] = int(item.get("dispatch_attempt") or 0) + 1
-            item["dispatch_started_at"] = time.time()
-            item["receipt_id"] = receipt.get("receipt_id")
-            item["receipt_plan_id"] = receipt.get("plan_id")
-            item["receipt_content_hash"] = receipt.get("content_hash")
-            item["receipt_mode"] = receipt.get("operation_mode")
-            state["status"] = "active"
-            save_mt_batch(state)
+            command_id = _mt_command_id(live_state, target_item)
+            target_item["command_id"] = command_id
+            target_item["status"] = "dispatching"
+            target_item.pop("queued_at", None)
+            target_item.pop("submitted_at", None)
+            target_item.pop("queue_token", None)
+            target_item.pop("wait_started_at", None)
+            target_item["dispatch_attempt"] = int(target_item.get("dispatch_attempt") or 0) + 1
+            target_item["dispatch_started_at"] = time.time()
+            target_item["receipt_id"] = receipt.get("receipt_id")
+            target_item["receipt_plan_id"] = receipt.get("plan_id")
+            target_item["receipt_content_hash"] = receipt.get("content_hash")
+            target_item["receipt_mode"] = receipt.get("operation_mode")
+            live_state["status"] = "active"
+            save_mt_batch(live_state)
+            if live_state is not state:
+                state.update(live_state)
+            if target_item is not item:
+                item.update(target_item)
 
-        payload = {
-            "op": "confirm",
-            "plan": item.get("plan_path"),
-            "preview": item.get("preview_path"),
-            "confirm_token": item.get("confirm_token"),
-            "receipt": receipt,
-            "allow_submit": True,
-            "canary_armed": True,
-            "timeout": 1800,
-            "plan_data": plan,
-            "title": item.get("title") or "",
-            "name": item.get("name") or "",
-            "material_sha256": (plan.get("piece") or {}).get("sha256") or "",
-        }
-        if device_id:
-            payload["device_id"] = device_id
-            payload["target_device_id"] = device_id
-        try:
-            response = enqueue_for_chat(
-                chat_id, "publish", payload, command_id=command_id,
-                device_id=device_id or None)
-        except Exception as exc:
-            detail = _remote_result_detail(
-                getattr(exc, "result", {}), str(exc) or "指令投递失败")
-            _mt_record_failure_locked(state, item, detail)
-            raise MTBindingError("第 %d 条指令投递失败：%s"
-                                 % (int(item.get("index") or 0), detail)) from exc
-        command = response.get("command") or {}
-        returned_id = str(command.get("command_id") or command.get("id") or "")
+    payload = {
+        "op": "confirm",
+        "plan": item.get("plan_path"),
+        "preview": item.get("preview_path"),
+        "confirm_token": item.get("confirm_token"),
+        "receipt": receipt,
+        "allow_submit": True,
+        "canary_armed": True,
+        "timeout": 1800,
+        "plan_data": plan,
+        "title": item.get("title") or "",
+        "name": item.get("name") or "",
+        "material_sha256": (plan.get("piece") or {}).get("sha256") or "",
+    }
+    if device_id:
+        payload["device_id"] = device_id
+        payload["target_device_id"] = device_id
+    try:
+        response = enqueue_for_chat(
+            chat_id, "publish", payload, command_id=command_id,
+            device_id=device_id or None)
+    except Exception as exc:
+        detail = _remote_result_detail(
+            getattr(exc, "result", {}), str(exc) or "指令投递失败")
+        ambiguous = isinstance(exc, (ControlPlaneError, TimeoutError, OSError)) and not isinstance(exc, UnknownChatError)
+        with MT_BATCH_LOCK:
+            post_state = (load_mt_batch(batch_id) if batch_id else None) or state
+            post_item = next((i for i in (post_state.get("items") or [])
+                              if i.get("index") == item_idx), None) or item
+            if ambiguous:
+                post_item["status"] = "needs_reconcile"
+                post_item["error"] = detail[:1000]
+                post_item["reconciled_at"] = time.time()
+                _mt_pause_remaining_locked(post_state, "前一条投递结果未知，已停止本批剩余发布", exclude=post_item)
+                post_state["status"] = "needs_reconcile"
+                post_state["reason"] = detail[:500]
+                save_mt_batch(post_state)
+            else:
+                _mt_record_failure_locked(post_state, post_item, detail)
+            if post_state is not state:
+                state.update(post_state)
+            if post_item is not item:
+                item.update(post_item)
+        raise MTBindingError("第 %d 条指令投递失败：%s"
+                             % (int(item_idx or 0), detail)) from exc
+    command = response.get("command") or {}
+    returned_id = str(command.get("command_id") or command.get("id") or "")
+    with MT_BATCH_LOCK:
+        post_state = (load_mt_batch(batch_id) if batch_id else None) or state
+        post_item = next((i for i in (post_state.get("items") or [])
+                          if i.get("index") == item_idx), None) or item
         if returned_id and returned_id != command_id:
             detail = "控制面返回的 command_id 与本地固定 id 不一致"
-            _mt_record_failure_locked(state, item, detail)
+            post_item["status"] = "needs_reconcile"
+            post_item["error"] = detail
+            post_item["reconciled_at"] = time.time()
+            _mt_pause_remaining_locked(post_state, detail, exclude=post_item)
+            post_state["status"] = "needs_reconcile"
+            post_state["reason"] = detail
+            save_mt_batch(post_state)
+            if post_state is not state:
+                state.update(post_state)
+            if post_item is not item:
+                item.update(post_item)
             raise MTBindingError("第 %d 条%s：%s != %s"
-                                 % (int(item.get("index") or 0), detail,
+                                 % (int(item_idx or 0), detail,
                                     command_id, returned_id))
-        item["status"] = "dispatched"
-        item["dispatched_at"] = time.time()
-        state["status"] = "active"
-        save_mt_batch(state)
-        return item
+        if post_item.get("status") == "dispatching":
+            post_item["status"] = "dispatched"
+            post_item["dispatched_at"] = time.time()
+            if not _mt_is_cancelled(post_state) and post_state.get("status") not in ("needs_reconcile", "failed", "cancelled", "cancelling"):
+                post_state["status"] = "active"
+            save_mt_batch(post_state)
+        if post_state is not state:
+            state.update(post_state)
+        if post_item is not item:
+            item.update(post_item)
+    return item
 
 
-def _dispatch_due_batches():
-    """Dispatch at most one item per batch, with one attempt and no retry."""
-    fired = 0
+_IN_FLIGHT_ITEM_STATUSES = frozenset({
+    "dispatching", "dispatched", "publishing", "unknown",
+    "needs_reconcile", "running", "queued"
+})
+
+import concurrent.futures as _cf
+_SCHED_MAX_WORKERS = 32
+_SCHED_DISPATCH_POOL = _cf.ThreadPoolExecutor(max_workers=_SCHED_MAX_WORKERS, thread_name_prefix="mt-sched-worker")
+_SCHED_NOTIFY_POOL = _cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="mt-sched-notify")
+_SCHED_PER_CUSTOMER_LIMIT = 2
+SCHED_MAX_WAIT_SECONDS = float(os.environ.get("SCHED_MAX_WAIT_SECONDS") or 120)
+_SCHED_ACTIVE_LOCK = threading.Lock()
+_SCHED_ACTIVE_TOTAL = 0
+_SCHED_ACTIVE_BY_CUSTOMER = {}
+_SCHED_RUNNING_ITEMS = set()
+_SCHED_METRICS = {"skipped_late": 0, "saturated": 0}
+
+
+def _sched_try_acquire(cid):
+    global _SCHED_ACTIVE_TOTAL
+    key = str(cid or "")
+    with _SCHED_ACTIVE_LOCK:
+        if _SCHED_ACTIVE_TOTAL >= _SCHED_MAX_WORKERS:
+            return False
+        if key and _SCHED_ACTIVE_BY_CUSTOMER.get(key, 0) >= _SCHED_PER_CUSTOMER_LIMIT:
+            return False
+        _SCHED_ACTIVE_TOTAL += 1
+        if key:
+            _SCHED_ACTIVE_BY_CUSTOMER[key] = _SCHED_ACTIVE_BY_CUSTOMER.get(key, 0) + 1
+        return True
+
+
+def _sched_release(cid):
+    global _SCHED_ACTIVE_TOTAL
+    key = str(cid or "")
+    with _SCHED_ACTIVE_LOCK:
+        if _SCHED_ACTIVE_TOTAL > 0:
+            _SCHED_ACTIVE_TOTAL -= 1
+        if key:
+            cur = _SCHED_ACTIVE_BY_CUSTOMER.get(key, 0)
+            if cur <= 1:
+                _SCHED_ACTIVE_BY_CUSTOMER.pop(key, None)
+            else:
+                _SCHED_ACTIVE_BY_CUSTOMER[key] = cur - 1
+
+
+def _safe_sched_reply(chat_id, text):
+    try:
+        reply(chat_id, text)
+    except Exception as exc:
+        print("[sched] notify reply failed: %s" % exc, flush=True)
+
+
+def _dispatch_due_batches(*, async_mode=False):
+    """Dispatch at most one item per batch/device, with one attempt and no retry."""
     try:
         names = sorted(os.listdir(MT_BATCH_DIR))
     except OSError:
         return 0
+    seen_devices = set()
+    candidates = []
+    loaded_states = []
+    pending_replies = []
     with MT_BATCH_LOCK:
         for name in names:
             if not name.endswith(".json") or name.startswith("latest_"):
                 continue
-            path = os.path.join(MT_BATCH_DIR, name)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    state = json.load(fh)
-            except Exception:
-                continue
+            state = load_mt_batch(name[:-5])
             if not isinstance(state, dict):
                 continue
-            if _mt_is_cancelled(state) or state.get("chat_id") in MT_CANCEL_SIGNALS:
+            if (_mt_is_cancelled(state) or state.get("chat_id") in MT_CANCEL_SIGNALS) and str(state.get("status")) not in ("cancelled", "completed", "expired"):
                 _mt_cancel_state(state)
-                save_mt_batch(state)
-                continue
-            if str(state.get("status")) not in ("scheduled", "active"):
-                continue
-            in_flight = any(
-                str(i.get("status")) in ("dispatching", "dispatched",
-                                         "needs_reconcile")
-                for i in (state.get("items") or []))
+                try:
+                    save_mt_batch(state)
+                except MTBindingError:
+                    state = load_mt_batch(name[:-5]) or state
+            cid_str = str(state.get("customer_id") or "")
+            bdev_str = str(state.get("device_id") or "")
+            in_flight = False
+            reverted_stale_q = False
+            scan_now = time.time()
+            for _it in (state.get("items") or []):
+                if not isinstance(_it, dict):
+                    continue
+                _st = str(_it.get("status") or "")
+                if _st == "queued" and not _it.get("command_id"):
+                    _qat = float(_it.get("submitted_at") or _it.get("queued_at") or 0)
+                    if _qat > 0 and (scan_now - _qat) > SCHED_MAX_WAIT_SECONDS:
+                        _rkey = (state.get("batch_id"), int(_it.get("index") or 0), _it.get("queue_token"))
+                        with _SCHED_ACTIVE_LOCK:
+                            _is_running = _rkey in _SCHED_RUNNING_ITEMS
+                        if _is_running:
+                            print("[sched] stale queued skip (running) batch=%s item=%s customer=%s" % (
+                                state.get("batch_id"), _it.get("index"), cid_str), flush=True)
+                        else:
+                            _it["status"] = "scheduled"
+                            _it.pop("queued_at", None)
+                            _it.pop("submitted_at", None)
+                            _it.pop("queue_token", None)
+                            reverted_stale_q = True
+                            print("[sched] stale queued reverted batch=%s item=%s customer=%s" % (
+                                state.get("batch_id"), _it.get("index"), cid_str), flush=True)
+                            continue
+                if _st in _IN_FLIGHT_ITEM_STATUSES:
+                    in_flight = True
+                    seen_devices.add((cid_str, str(_it.get("device_id") or bdev_str)))
+            if reverted_stale_q:
+                try:
+                    save_mt_batch(state)
+                except MTBindingError:
+                    state = load_mt_batch(name[:-5]) or state
             if in_flight:
-                # Never fan out a second publish while one is still in flight.
+                seen_devices.add((cid_str, bdev_str))
+                continue
+            loaded_states.append(state)
+
+        for state in loaded_states:
+            if str(state.get("status")) not in ("scheduled", "active"):
                 continue
             scheduled = [i for i in (state.get("items") or [])
                          if isinstance(i, dict) and i.get("status") == "scheduled"]
             if not scheduled:
                 continue
             chat_id = str(state.get("chat_id") or "")
-            try:
-                bound = (lookup_customer(chat_id) or {}).get("customer_id")
-            except Exception as exc:
-                print("[sched] customer lookup failed: %s" % exc, flush=True)
-                continue
-            if str(bound or "") != str(state.get("customer_id") or ""):
-                state["status"] = "cancelled"
-                state["cancel_reason"] = "chat rebound before dispatch"
-                save_mt_batch(state)
-                continue
             scheduled.sort(key=lambda row: (
                 _parse_schedule_ts(row.get("schedule_at")) or float("inf"),
                 int(row.get("index") or 0)))
             item = scheduled[0]
+            dev_key = (str(state.get("customer_id") or ""),
+                       str(item.get("device_id") or state.get("device_id") or ""))
+            if dev_key in seen_devices:
+                continue
             due = _parse_schedule_ts(item.get("schedule_at"))
             now_ts = time.time()
             if due is None:
                 detail = "计划时间无效：%s" % item.get("schedule_at")
                 _mt_record_failure_locked(state, item, detail)
-                reply(chat_id, "第 %d 条%s；本批已停止，不会自动重试。"
-                      % (int(item.get("index") or 0), detail))
+                pending_replies.append((chat_id, "第 %d 条%s；本批已停止，不会自动重试。"
+                                        % (int(item.get("index") or 0), detail)))
                 continue
             if now_ts - due > 600:
                 item["status"] = "expired"
@@ -5242,42 +5652,275 @@ def _dispatch_due_batches():
                     state, "前一条错过排期窗口，已停止本批剩余发布", exclude=item)
                 state["status"] = "expired"
                 save_mt_batch(state)
-                reply(chat_id, "排期已过，第 %d 条没有发出；本批已停止，请重新发「发布」。"
-                      % int(item.get("index") or 0))
+                pending_replies.append((chat_id, "排期已过，第 %d 条没有发出；本批已停止，请重新发「发布」。"
+                                        % int(item.get("index") or 0)))
                 continue
             if due - now_ts > SCHEDULE_DISPATCH_LEAD:
                 continue
+            _existing_wstart = item.get("wait_started_at")
+            if _existing_wstart is not None and (now_ts - float(_existing_wstart)) > SCHED_MAX_WAIT_SECONDS:
+                item["status"] = "expired"
+                item["error"] = "排队超过 120 秒未发出，本条已跳过"
+                item.pop("queued_at", None)
+                item.pop("submitted_at", None)
+                item.pop("queue_token", None)
+                item.pop("wait_started_at", None)
+                if not any(isinstance(x, dict) and x.get("status") in ("pending", "scheduled", "queued", "dispatching", "dispatched", "running") for x in (state.get("items") or [])):
+                    state["status"] = "expired"
+                try:
+                    save_mt_batch(state)
+                except MTBindingError:
+                    continue
+                with _SCHED_ACTIVE_LOCK:
+                    _SCHED_METRICS["skipped_late"] += 1
+                pending_replies.append((chat_id, "排队超过 120 秒未发出，本条已跳过"))
+                continue
+            if _existing_wstart is None:
+                item["wait_started_at"] = now_ts
+            qtoken = uuid.uuid4().hex
+            item["status"] = "queued"
+            item["queued_at"] = now_ts
+            item["submitted_at"] = now_ts
+            item["queue_token"] = qtoken
             try:
-                if state.get("confirmation_digest") and _mt_contract_digest(state) != state["confirmation_digest"]:
-                    raise MTBindingError("confirmed content changed before dispatch")
-                _mt_reschedule_item(
-                    chat_id, item, item.get("schedule_at"), require_window=True)
+                save_mt_batch(state)
+            except MTBindingError:
+                continue
+            seen_devices.add(dev_key)
+            candidates.append((state.get("batch_id"), chat_id,
+                               int(item.get("index") or 0),
+                               qtoken,
+                               json.loads(json.dumps(item)),
+                               str(state.get("customer_id") or ""),
+                               now_ts))
+    if pending_replies:
+        if async_mode:
+            for _rc, _rt in pending_replies:
+                _SCHED_NOTIFY_POOL.submit(_safe_sched_reply, _rc, _rt)
+        else:
+            for _rc, _rt in pending_replies:
+                _safe_sched_reply(_rc, _rt)
+    if not candidates:
+        return 0
+
+    def _notify_sched(cid_chat, text):
+        if async_mode:
+            _SCHED_NOTIFY_POOL.submit(_safe_sched_reply, cid_chat, text)
+        else:
+            _safe_sched_reply(cid_chat, text)
+
+    def _revert_unsubmitted_queued(cand, *, allow_self=False):
+        batch_id, _chat_id, item_idx, qtoken, _item_copy, _cid = cand[:6]
+        rkey = (batch_id, int(item_idx or 0), qtoken)
+        if not allow_self:
+            with _SCHED_ACTIVE_LOCK:
+                if rkey in _SCHED_RUNNING_ITEMS:
+                    return
+        with MT_BATCH_LOCK:
+            if not allow_self:
+                with _SCHED_ACTIVE_LOCK:
+                    if rkey in _SCHED_RUNNING_ITEMS:
+                        return
+            st = load_mt_batch(batch_id)
+            if st:
+                li = next((i for i in (st.get("items") or []) if int(i.get("index") or 0) == item_idx), None)
+                if li and li.get("status") == "queued" and li.get("queue_token") == qtoken and not li.get("command_id"):
+                    li["status"] = "scheduled"
+                    li.pop("queued_at", None)
+                    li.pop("submitted_at", None)
+                    li.pop("queue_token", None)
+                    try:
+                        save_mt_batch(st)
+                    except MTBindingError:
+                        pass
+
+    def _run_candidate(cand):
+        batch_id, chat_id, item_idx, qtoken, item_copy, cid_str, submitted_at = cand
+        rkey = (batch_id, int(item_idx or 0), qtoken)
+        with _SCHED_ACTIVE_LOCK:
+            _SCHED_RUNNING_ITEMS.add(rkey)
+        try:
+            return _run_candidate_inner(cand, batch_id, chat_id, item_idx, qtoken, item_copy, cid_str, submitted_at)
+        finally:
+            with _SCHED_ACTIVE_LOCK:
+                _SCHED_RUNNING_ITEMS.discard(rkey)
+
+    def _run_candidate_inner(cand, batch_id, chat_id, item_idx, qtoken, item_copy, cid_str, submitted_at):
+        # 两种超时的区别：submitted_at 检查单轮入线程池后的晚启动延迟；wait_started_at 跨越多次配额饱和退让，兜底累计排队总时长。
+        now_inner = time.time()
+        wstart = (item_copy or {}).get("wait_started_at")
+        effective_start = float(wstart if wstart is not None else (submitted_at or 0))
+        total_waited = (now_inner - effective_start) if effective_start else 0.0
+        waited = (now_inner - float(submitted_at)) if submitted_at else 0.0
+        if (effective_start and total_waited > SCHED_MAX_WAIT_SECONDS) or (submitted_at and waited > SCHED_MAX_WAIT_SECONDS):
+            _revert_unsubmitted_queued(cand, allow_self=True)
+            print("[sched] skipped_late batch=%s item=%d customer=%s waited=%.1fs" % (
+                batch_id, item_idx, cid_str, max(total_waited, waited)), flush=True)
+            return 0
+        try:
+            bound = (lookup_customer(chat_id, timeout=15) or {}).get("customer_id")
+        except Exception as exc:
+            print("[sched] customer lookup failed: %s" % exc, flush=True)
+            _revert_unsubmitted_queued(cand, allow_self=True)
+            return 0
+        with MT_BATCH_LOCK:
+            state = load_mt_batch(batch_id)
+            if not state or str(state.get("status")) not in ("scheduled", "active"):
+                return 0
+            if _mt_is_cancelled(state) or chat_id in MT_CANCEL_SIGNALS:
+                live_item = next((i for i in (state.get("items") or []) if int(i.get("index") or 0) == item_idx), None)
+                if live_item and live_item.get("status") == "queued" and not live_item.get("command_id"):
+                    live_item["status"] = "scheduled"
+                    live_item.pop("queued_at", None)
+                    live_item.pop("submitted_at", None)
+                    live_item.pop("queue_token", None)
+                _mt_cancel_state(state)
+                save_mt_batch(state)
+                return 0
+            if str(bound or "") != str(state.get("customer_id") or ""):
+                state["status"] = "cancelled"
+                state["cancel_reason"] = "chat rebound before dispatch"
+                save_mt_batch(state)
+                return 0
+            live_check = next((i for i in (state.get("items") or []) if int(i.get("index") or 0) == item_idx), None)
+            if not live_check or live_check.get("status") != "queued" or live_check.get("queue_token") != qtoken:
+                return 0
+            digest_failed = False
+            if state.get("confirmation_digest") and _mt_contract_digest(state) != state["confirmation_digest"]:
+                _mt_record_failure_locked(state, live_check, "confirmed content changed before dispatch")
+                digest_failed = True
+            else:
+                rev_before = state.get("draft_revision")
+                digest_before = state.get("confirmation_digest")
+        if digest_failed:
+            _notify_sched(chat_id, "排期发布失败（第 %d 条）：confirmed content changed before dispatch\n本批已停止，不会自动重试。" % item_idx)
+            return 0
+        try:
+            _mt_reschedule_item(
+                chat_id, item_copy, item_copy.get("schedule_at"), require_window=True, read_timeout=60)
+            with MT_BATCH_LOCK:
+                state = load_mt_batch(batch_id)
+                if not state or _mt_is_cancelled(state) or chat_id in MT_CANCEL_SIGNALS:
+                    if state:
+                        live_item = next((i for i in (state.get("items") or []) if int(i.get("index") or 0) == item_idx), None)
+                        if live_item and live_item.get("status") == "queued" and not live_item.get("command_id"):
+                            live_item["status"] = "scheduled"
+                            live_item.pop("queued_at", None)
+                            live_item.pop("submitted_at", None)
+                            live_item.pop("queue_token", None)
+                        _mt_cancel_state(state)
+                        save_mt_batch(state)
+                    return 0
+                if state.get("draft_revision") != rev_before or state.get("confirmation_digest") != digest_before:
+                    raise MTBindingError("confirmed content changed while refreshing preview")
+                live_item = next((i for i in (state.get("items") or [])
+                                  if int(i.get("index") or 0) == item_idx), None)
+                if not live_item or live_item.get("status") != "queued" or live_item.get("queue_token") != qtoken:
+                    return 0
+                live_item.update(item_copy)
+                live_item["status"] = "queued"
+                live_item["queue_token"] = qtoken
                 if state.get("confirmation_digest") and _mt_contract_digest(state) != state["confirmation_digest"]:
                     raise MTBindingError("confirmed content changed while refreshing preview")
-                _dispatch_mt_item(chat_id, state, item)
-                fired += 1
-                reply(chat_id, "到点了，正在发布第 %d 条：%s"
-                      % (int(item.get("index") or 0),
-                         item.get("title") or item.get("name") or ""))
-            except Exception as exc:
-                detail = _remote_result_detail(
-                    getattr(exc, "result", {}), str(exc) or "排期发布失败")
-                _mt_record_failure_locked(state, item, detail)
-                reply(chat_id, "排期发布失败（第 %d 条）：%s\n本批已停止，不会自动重试。"
-                      % (int(item.get("index") or 0), _mt_display_error(detail)))
-            # One dispatch attempt per batch per cycle; never fan out three
-            # commands in the same 30-second window.
-            break
-    return fired
+            _dispatch_mt_item(chat_id, state, live_item, expected_queue_token=qtoken)
+            print("[sched] dispatched batch=%s item=%d customer=%s" % (batch_id, item_idx, cid_str), flush=True)
+            _notify_sched(chat_id, "到点了，正在发布第 %d 条：%s"
+                          % (item_idx, item_copy.get("title") or item_copy.get("name") or ""))
+            return 1
+        except Exception as exc:
+            detail = _remote_result_detail(
+                getattr(exc, "result", {}), str(exc) or "排期发布失败")
+            with MT_BATCH_LOCK:
+                state = load_mt_batch(batch_id)
+                if state:
+                    live_item = next((i for i in (state.get("items") or [])
+                                      if int(i.get("index") or 0) == item_idx), None)
+                    if live_item and live_item.get("status") == "queued" and live_item.get("queue_token") == qtoken:
+                        _mt_record_failure_locked(state, live_item, detail)
+            _notify_sched(chat_id, "排期发布失败（第 %d 条）：%s\n本批已停止，不会自动重试。"
+                          % (item_idx, _mt_display_error(detail)))
+            return 0
+
+    def _run_with_quota(cand):
+        try:
+            return _run_candidate(cand)
+        finally:
+            _sched_release(cand[5])
+
+    def _log_future_exc(fut):
+        try:
+            exc = fut.exception()
+        except Exception as cb_exc:
+            print("[sched] worker future callback error: %s" % cb_exc, flush=True)
+            return
+        if exc is not None:
+            print("[sched] worker unhandled exception: %r" % (exc,), flush=True)
+
+    if async_mode:
+        futures = []
+        saturated_round = 0
+        for cand in candidates:
+            if not _sched_try_acquire(cand[5]):
+                saturated_round += 1
+                with _SCHED_ACTIVE_LOCK:
+                    _SCHED_METRICS["saturated"] += 1
+                _wstart = cand[4].get("wait_started_at")
+                _scan_now = time.time()
+                if _wstart is not None and (_scan_now - float(_wstart)) > SCHED_MAX_WAIT_SECONDS:
+                    _b_id, _c_id, _i_idx, _qtok = cand[:4]
+                    _expired_ok = False
+                    with MT_BATCH_LOCK:
+                        _st = load_mt_batch(_b_id)
+                        if _st:
+                            _li = next((i for i in (_st.get("items") or []) if int(i.get("index") or 0) == _i_idx), None)
+                            if _li and _li.get("status") == "queued" and _li.get("queue_token") == _qtok and not _li.get("command_id"):
+                                _li["status"] = "expired"
+                                _li["error"] = "排队超过 120 秒未发出，本条已跳过"
+                                _li.pop("queued_at", None)
+                                _li.pop("submitted_at", None)
+                                _li.pop("queue_token", None)
+                                _li.pop("wait_started_at", None)
+                                if not any(isinstance(x, dict) and x.get("status") in ("pending", "scheduled", "queued", "dispatching", "dispatched", "running") for x in (_st.get("items") or [])):
+                                    _st["status"] = "expired"
+                                try:
+                                    save_mt_batch(_st)
+                                    _expired_ok = True
+                                except MTBindingError:
+                                    pass
+                    if _expired_ok:
+                        with _SCHED_ACTIVE_LOCK:
+                            _SCHED_METRICS["skipped_late"] += 1
+                        _notify_sched(_c_id, "排队超过 120 秒未发出，本条已跳过")
+                        continue
+                _revert_unsubmitted_queued(cand)
+                continue
+            cand = cand[:6] + (time.time(),)
+            try:
+                fut = _SCHED_DISPATCH_POOL.submit(_run_with_quota, cand)
+            except Exception:
+                _sched_release(cand[5])
+                _revert_unsubmitted_queued(cand)
+                raise
+            fut.add_done_callback(_log_future_exc)
+            futures.append(fut)
+        if saturated_round:
+            with _SCHED_ACTIVE_LOCK:
+                sat_total = _SCHED_METRICS["saturated"]
+                late_total = _SCHED_METRICS["skipped_late"]
+            print("[sched] pool/quota saturated round=%d submitted=%d saturated=%d skipped_late=%d" % (
+                saturated_round, len(futures), sat_total, late_total), flush=True)
+        return len(futures)
+    futures = [_SCHED_DISPATCH_POOL.submit(_run_candidate, cand) for cand in candidates]
+    return sum(f.result() for f in futures)
 
 
 def start_scheduled_dispatcher():
     def _loop():
         while True:
             try:
-                count = _dispatch_due_batches()
+                count = _dispatch_due_batches(async_mode=True)
                 if count:
-                    print("[sched] dispatched %d item(s)" % count, flush=True)
+                    print("[sched] submitted %d item(s)" % count, flush=True)
             except Exception as exc:
                 print("scheduled dispatcher error", exc, flush=True)
             time.sleep(30)
@@ -5588,9 +6231,8 @@ def _mt_apply_result(chat_id, command, result):
         for name in names:
             if not name.endswith(".json") or name.startswith("latest_"):
                 continue
-            with open(os.path.join(MT_BATCH_DIR, name), encoding="utf-8") as fh:
-                batch = json.load(fh)
-            if batch.get("chat_id") != chat_id or batch.get("customer_id") != cid:
+            batch = load_mt_batch(name[:-5])
+            if not batch or batch.get("chat_id") != chat_id or batch.get("customer_id") != cid:
                 continue
             for item in batch.get("items") or []:
                 if item.get("command_id") != command_id:
@@ -5599,6 +6241,7 @@ def _mt_apply_result(chat_id, command, result):
                     return
                 item["normalized_result"] = result
                 item["status"] = result["status"]
+                item.pop("wait_started_at", None)
                 item["work_id"] = result["platform_work_id"]
                 item["review_status"] = result["review_status"]
                 if result["status"] != "published":
@@ -5646,12 +6289,12 @@ def _mt_store_result(state, chat_id, command):
 
 
 def _mt_prepare_notification(state, record):
-    # Idempotent replay heals a crash between result persistence and outbox creation.
-    _mt_apply_result(record["chat_id"], record, record["normalized_result"])
     key = hashlib.sha256(json.dumps([record["customer_id"], record["command_id"],
                                     record["chat_id"], "publish_result"]).encode()).hexdigest()[:32]
     outbox = state.setdefault("notifications", {})
     if key not in outbox:
+        # Idempotent replay heals a crash between result persistence and outbox creation.
+        _mt_apply_result(record["chat_id"], record, record["normalized_result"])
         outbox[key] = {"command_id": record["command_id"],
                        "customer_id": record["customer_id"], "chat_id": record["chat_id"],
                        "text": _mt_render_result(record["normalized_result"]),
@@ -5659,7 +6302,36 @@ def _mt_prepare_notification(state, record):
         _save_mt_result_state(state)
 
 
+def _mt_prune_result_state(state, now=None):
+    now = time.time() if now is None else now
+    cutoff = now - 7 * 86400
+    changed = False
+    outbox = state.get("notifications") or {}
+    results = state.get("results") or {}
+    seen = state.get("seen") or {}
+    for k, notice in list(outbox.items()):
+        if notice.get("status") == "sent" and float(notice.get("sent_at") or 0) < cutoff:
+            cid = notice.get("command_id")
+            outbox.pop(k, None)
+            if cid:
+                results.pop(cid, None)
+            changed = True
+    for cid, rec in list(results.items()):
+        if float(rec.get("recorded_at") or 0) < cutoff:
+            has_pending = any(n.get("command_id") == cid and n.get("status") != "sent" for n in outbox.values())
+            if not has_pending:
+                results.pop(cid, None)
+                changed = True
+    for cid, ts in list(seen.items()):
+        if float(ts or 0) < cutoff:
+            seen.pop(cid, None)
+            changed = True
+    if changed:
+        _save_mt_result_state(state)
+
+
 def _mt_flush_notifications(state):
+    _mt_prune_result_state(state)
     for record in list(state.get("results", {}).values()):
         _mt_prepare_notification(state, record)
     sent = 0
@@ -5814,44 +6486,68 @@ def start_mt_result_relay():
 
 
 def _mt_send_now(chat_id):
-    with MT_BATCH_LOCK:
-        return _mt_send_now_locked(chat_id)
+    return _mt_send_now_locked(chat_id)
 
 
 def _mt_send_now_locked(chat_id):
     """把最新一批里还没发的条目改成 1 分钟后发（客户机只认计划时间之后）。"""
     import datetime as _dt
-    batch = load_latest_mt_batch(chat_id)
-    if not batch:
-        reply(chat_id, "没有可发的任务。先发「发布」生成计划。")
-        return
-    items = [i for i in (batch.get("items") or [])
-             if isinstance(i, dict) and i.get("status") in ("scheduled", "pending", "failed")]
-    if not items:
-        reply(chat_id, "这一批没有待发的条目（可能已发完）。要重发请发「发布」。")
-        return
-    item = items[0]
+    with MT_BATCH_LOCK:
+        batch = load_latest_mt_batch(chat_id)
+        if not batch:
+            reply(chat_id, "没有可发的任务。先发「发布」生成计划。")
+            return
+        if (_mt_is_cancelled(batch)
+                or batch.get("status") not in ("scheduled", "pending")):
+            reply(chat_id, "当前批次已取消或不可改期，请重新发「发布」。")
+            return
+        items = [i for i in (batch.get("items") or [])
+                 if isinstance(i, dict) and i.get("status") in ("scheduled", "pending")]
+        if not items:
+            reply(chat_id, "这一批没有待发的条目（可能已发完）。要重发请发「发布」。")
+            return
+        batch_id = batch.get("batch_id")
+        expected_rev = batch.get("draft_revision")
+        expected_status = batch.get("status")
+        item_idx = int(items[0].get("index") or 0)
+        item_copy = json.loads(json.dumps(items[0]))
+        batch_dev = batch.get("device_id")
     sched = (_dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8)))
              + _dt.timedelta(seconds=90)).replace(microsecond=0).isoformat()
     try:
-        _mt_reschedule_item(chat_id, item, sched)
+        _mt_reschedule_item(chat_id, item_copy, sched)
         customer = lookup_customer(chat_id) or {}
         raw = remote_op(str(customer.get("customer_id") or ""), "read",
-                        {"path": str(item.get("plan_path") or "")}, timeout=60,
-                        device_id=item.get("device_id") or batch.get("device_id"))
+                        {"path": str(item_copy.get("plan_path") or "")}, timeout=60,
+                        device_id=item_copy.get("device_id") or batch_dev)
         import base64 as _b64
-        item["plan_data"] = json.loads(_b64.b64decode(raw.get("base64") or "").decode("utf-8-sig"))
-        item["content_hash"] = (item["plan_data"].get("compliance") or {}).get("content_hash")
-        item["schedule_at"] = item["plan_data"].get("schedule_at") or sched
+        item_copy["plan_data"] = json.loads(_b64.b64decode(raw.get("base64") or "").decode("utf-8-sig"))
+        item_copy["content_hash"] = (item_copy["plan_data"].get("compliance") or {}).get("content_hash")
+        item_copy["schedule_at"] = item_copy["plan_data"].get("schedule_at") or sched
     except Exception as exc:
         reply(chat_id, "立即发准备失败：%s" % friendly_error(str(exc), "请稍后重试。"))
         return
-    item["status"] = "scheduled"
-    batch["status"] = "scheduled"
-    batch["confirmed_at"] = time.time()
-    save_mt_batch(batch)
+    with MT_BATCH_LOCK:
+        live = load_mt_batch(batch_id)
+        if (not live or _mt_is_cancelled(live) or chat_id in MT_CANCEL_SIGNALS
+                or live.get("status") != expected_status
+                or live.get("draft_revision") != expected_rev):
+            reply(chat_id, "批次状态或版本已变更（如已取消），本次改期未写入。")
+            return
+        live_item = next((i for i in (live.get("items") or [])
+                          if int(i.get("index") or 0) == item_idx), None)
+        if not live_item or live_item.get("status") not in ("scheduled", "pending"):
+            reply(chat_id, "条目状态已变更，本次改期未写入。")
+            return
+        live_item.update(item_copy)
+        live_item["status"] = "scheduled"
+        live["status"] = "scheduled"
+        live["confirmed_at"] = time.time()
+        if live.get("confirmation_digest"):
+            live["confirmation_digest"] = _mt_contract_digest(live)
+        save_mt_batch(live)
     reply(chat_id, "好，改成 %s 发（约 1 分钟后），到点自动下发。"
-          % _fmt_slot(item.get("schedule_at")))
+          % _fmt_slot(item_copy.get("schedule_at")))
 
 
 
@@ -5917,52 +6613,71 @@ def _parse_cn_time(text, now=None):
 
 
 def _mt_change_schedule(chat_id, text):
-    with MT_BATCH_LOCK:
-        return _mt_change_schedule_locked(chat_id, text)
+    return _mt_change_schedule_locked(chat_id, text)
 
 
 def _mt_change_schedule_locked(chat_id, text):
     import datetime as dt
     cid = str((lookup_customer(chat_id) or {}).get('customer_id') or '')
-    d = _dialog_load(chat_id, cid)
-    batch = load_mt_batch(d.get('batch_id'))
-    if (not batch or batch.get('customer_id') != cid or batch.get('chat_id') != chat_id
-            or batch.get('cancel_requested') or batch.get('status') not in ('pending', 'scheduled')
-            or not batch.get('topics_answered')):
-        return reply(chat_id, '\u6ca1\u6709\u53ef\u5b89\u5168\u6539\u671f\u7684\u5f53\u524d\u8349\u7a3f\uff1b\u5df2\u53d6\u6d88\u3001\u5728\u9014\u6216\u5f85\u6838\u5b9e\u6279\u6b21\u4e0d\u80fd\u7531\u6539\u671f\u6062\u590d\u3002')
     target = _parse_cn_time(text)
     if not target:
         return reply(chat_id, '\u8bf7\u8bf4\u660e\u5177\u4f53\u65f6\u95f4\uff0c\u4f8b\u5982\u300c\u6539\u5230\u660e\u592911\u70b9\u300d\u3002')
     if re.search(r'\u7b2c.*\u6761', text):
         return reply(chat_id, '\u5f53\u524d\u4ec5\u652f\u6301\u6574\u6279\u6539\u6392\u671f\uff1b\u672a\u4fee\u6539\u4efb\u4f55\u6761\u76ee\u3002')
-    # Persist unapproved version before remote writes. Partial failure cannot dispatch.
-    batch['status'] = 'editing'
-    batch['confirmation_digest'] = None
-    batch['draft_revision'] += 1
-    for item in batch['items']:
-        item['status'] = 'pending'
-        _mt_clear_credentials(item)
-    save_mt_batch(batch)
-    d.update(revision=batch['draft_revision'], status='editing')
-    _dialog_save(d)
+    with MT_BATCH_LOCK:
+        d = _dialog_load(chat_id, cid)
+        batch = load_mt_batch(d.get('batch_id'))
+        if (not batch or batch.get('customer_id') != cid or batch.get('chat_id') != chat_id
+                or _mt_is_cancelled(batch) or batch.get('status') not in ('pending', 'scheduled')
+                or not batch.get('topics_answered')):
+            return reply(chat_id, '\u6ca1\u6709\u53ef\u5b89\u5168\u6539\u671f\u7684\u5f53\u524d\u8349\u7a3f\uff1b\u5df2\u53d6\u6d88\u3001\u5728\u9014\u6216\u5f85\u6838\u5b9e\u6279\u6b21\u4e0d\u80fd\u7531\u6539\u671f\u6062\u590d\u3002')
+        batch_id = batch['batch_id']
+        batch['status'] = 'editing'
+        batch['confirmation_digest'] = None
+        batch['draft_revision'] = int(batch.get('draft_revision') or 0) + 1
+        expected_rev = batch['draft_revision']
+        for item in batch['items']:
+            item['status'] = 'pending'
+            item.pop('wait_started_at', None)
+            _mt_clear_credentials(item)
+        save_mt_batch(batch)
+        items_copy = json.loads(json.dumps(batch['items']))
+        d.update(revision=expected_rev, status='editing')
+        _dialog_save(d)
     try:
-        for order, item in enumerate(batch['items']):
+        for order, item in enumerate(items_copy):
             if chat_id in MT_CANCEL_SIGNALS:
                 raise MTBindingError('cancel during reschedule')
             sched = (target + dt.timedelta(minutes=5 * order)).replace(microsecond=0).isoformat()
             _mt_reschedule_item(chat_id, item, sched)
-        batch['status'] = 'pending'
-        batch['expires_at'] = time.time() + PENDING_TTL_SECONDS
-        batch['confirmation_digest'] = _mt_contract_digest(batch)
-        save_mt_batch(batch)
-        d['status'] = 'awaiting_confirmation'
-        _dialog_save(d)
-        send_mt_confirm_card(chat_id, batch)
+        with MT_BATCH_LOCK:
+            live = load_mt_batch(batch_id)
+            if not live or _mt_is_cancelled(live) or chat_id in MT_CANCEL_SIGNALS:
+                if live:
+                    _mt_cancel_state(live)
+                    save_mt_batch(live)
+                return reply(chat_id, '\u6539\u671f\u671f\u95f4\u6279\u6b21\u5df2\u53d6\u6d88\uff0c\u672a\u6062\u590d\u8be5\u6279\u6b21\u3002')
+            if live.get('status') != 'editing' or live.get('draft_revision') != expected_rev:
+                raise MTBindingError('batch state or revision changed during reschedule')
+            live['items'] = items_copy
+            live['status'] = 'pending'
+            live['expires_at'] = time.time() + PENDING_TTL_SECONDS
+            live['confirmation_digest'] = _mt_contract_digest(live)
+            save_mt_batch(live)
+            d_live = _dialog_load(chat_id, cid)
+            if d_live.get('batch_id') == batch_id and d_live.get('revision') == expected_rev:
+                d_live['status'] = 'awaiting_confirmation'
+                _dialog_save(d_live)
+            batch_for_card = live
+        send_mt_confirm_card(chat_id, batch_for_card)
         return reply(chat_id, '\u65b0\u6392\u671f\u5df2\u751f\u6210\uff0c\u8bf7\u91cd\u65b0\u786e\u8ba4\uff1b\u65e7\u786e\u8ba4\u5361\u5df2\u5931\u6548\u3002')
     except Exception:
-        batch['status'] = 'needs_reconcile'
-        batch['reason'] = 'reschedule incomplete; no automatic dispatch'
-        save_mt_batch(batch)
+        with MT_BATCH_LOCK:
+            live = load_mt_batch(batch_id)
+            if live and not _mt_is_cancelled(live) and live.get('draft_revision') == expected_rev:
+                live['status'] = 'needs_reconcile'
+                live['reason'] = 'reschedule incomplete; no automatic dispatch'
+                save_mt_batch(live)
         return reply(chat_id, '\u6539\u671f\u672a\u5b8c\u6210\uff0c\u5df2\u505c\u6b62\u672c\u6279\u8c03\u5ea6\uff0c\u9700\u8981\u6838\u5bf9\u540e\u91cd\u65b0\u51c6\u5907\u3002')
 
 
@@ -6296,7 +7011,7 @@ def _mt_cancel_state(state):
     state['cancel_requested'] = True
     state.setdefault('cancelled_at', time.time())
     for item in state.get('items') or []:
-        if item.get('status') in ('pending', 'scheduled', 'planned', 'paused') and not item.get('command_id'):
+        if item.get('status') in ('pending', 'scheduled', 'planned', 'paused', 'queued') and not item.get('command_id'):
             item['status'] = 'skipped'
             item['error'] = 'cancelled by customer'
             _mt_clear_credentials(item)
@@ -6992,8 +7707,8 @@ def _once_mark(name):
 
 
 def _once_queue():
-    code = ("import os,json;print(json.dumps(sorted(f for f in os.listdir(r'%s')"
-            " if f.lower().endswith('.mp4'))))" % PUB_INBOX)
+    code = ("import os,json;print(json.dumps(sorted(f for f in os.listdir(%s)"
+            " if f.lower().endswith('.mp4'))))" % json.dumps(str(PUB_INBOX)))
     d = _once_call([ONCE_PY, "-c", code], timeout=60)
     try:
         names = json.loads((d.get("stdout") or "[]").strip().splitlines()[-1])
@@ -7261,7 +7976,7 @@ def _legacy_verify_published(title, since_ts, timeout=420):
         run_cli(["collect-all", "--skip-xingtu"], timeout=timeout)
         base = WORKER_ROOT + r"\out\douyin"
         code = ("import glob,json,os,io;"
-                "fs=glob.glob(os.path.join(r'%s','*.json'));"
+                "fs=glob.glob(os.path.join(%s,'*.json'));"
                 "fs.sort(key=os.path.getmtime,reverse=True);"
                 "out=[];"
                 "seen=set();"
@@ -7272,7 +7987,7 @@ def _legacy_verify_published(title, since_ts, timeout=420):
                 "        k=(x.get('作品名称'),x.get('发布时间'))\n"
                 "        if k in seen: continue\n"
                 "        seen.add(k); out.append([x.get('作品名称'),x.get('发布时间')])\n"
-                "print(json.dumps(out,ensure_ascii=False))" % base.replace("\\","\\\\"))
+                "print(json.dumps(out,ensure_ascii=False))" % json.dumps(str(base)))
         raw = run_on_client(code, timeout=120)
         line = raw.strip().splitlines()[-1] if raw.strip() else "[]"
         recs = json.loads(line)
@@ -7287,7 +8002,8 @@ def _legacy_verify_published(title, since_ts, timeout=420):
                 continue
             try:
                 import datetime as _d
-                dt = _d.datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S")
+                tz_cn = _d.timezone(_d.timedelta(hours=8))
+                dt = _d.datetime.strptime(str(ts)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz_cn)
                 if dt.timestamp() >= since_ts - 300:
                     if best is None or str(ts) > best:
                         best = str(ts)
@@ -7395,11 +8111,16 @@ def confirm_once_publish(chat_id):
         for k, it in enumerate(items, 1):
             _t0 = time.time()
             try:
+                _vid = str(it.get("video") or "")
+                if not _vid or ntpath.basename(_vid) != _vid:
+                    raise ValueError("invalid video filename")
+                _star = it["star"] if "star" in it else ((ONCE_MODE.get(chat_id) or "\u661f\u56fe") == "\u661f\u56fe")
+                _task = it.get("task") or ONCE_TASK_OVERRIDE.get(chat_id) or ONCE_TASK
                 d = _once_call([ONCE_PY, ONCE_SCRIPT,
-                                PUB_INBOX + "\\" + it["video"],
+                                PUB_INBOX + "\\" + _vid,
                                 "--title", it["title"],
                                 "--tags", "|".join(it.get("tags") or ONCE_TAGS.split("|")),
-                                ] + (["--task", (ONCE_TASK_OVERRIDE.get(chat_id) or ONCE_TASK)] if (ONCE_MODE.get(chat_id) or "\u661f\u56fe") == "\u661f\u56fe" else []) + ["--publish"], timeout=420)
+                                ] + (["--task", _task] if _star else []) + ["--publish"], timeout=420)
                 out = (d.get("stdout") or "").strip()
                 ok = False
                 try:
@@ -7531,7 +8252,10 @@ def _sched_worker():
 def _run_scheduled(job):
     chat_id = job.get("chat")
     for it in job.get("items") or []:
-        args = [ONCE_PY, ONCE_SCRIPT, PUB_INBOX + "\\" + it["video"],
+        _vid = str(it.get("video") or "")
+        if not _vid or ntpath.basename(_vid) != _vid:
+            continue
+        args = [ONCE_PY, ONCE_SCRIPT, PUB_INBOX + "\\" + _vid,
                 "--title", it["title"], "--tags", "|".join(it.get("tags") or ONCE_TAGS.split("|"))]
         if it.get("star"):
             args += ["--task", it.get("task") or ONCE_TASK]
@@ -7603,25 +8327,24 @@ def llm_chat(user_text, system_text=""):
                                           "Authorization": "Bearer " + LLM_KEY})
     try:
         r = json.loads(urllib.request.urlopen(req, timeout=60).read())
-        return scrub_fake_success((r["choices"][0]["message"].get("content") or "").strip())
+        return (r["choices"][0]["message"].get("content") or "").strip()
     except Exception as exc:
         return "\u6570\u636e\u5206\u6790\u5931\u8d25\uff1a%s" % str(exc)[:120]
 
 
 def _newest_data_json():
     code = ("import glob,os,json;"
-            "base=r'%s';"
+            "base=%s;"
             "fs=glob.glob(os.path.join(base,'out','**','*.json'),recursive=True);"
             "fs=[f for f in fs if os.path.getsize(f)>500];"
             "fs.sort(key=os.path.getmtime,reverse=True);"
-            "print(fs[0] if fs else '')") % WORKER_ROOT.replace("\\", "\\\\")
+            "print(fs[0] if fs else '')") % json.dumps(str(WORKER_ROOT))
     d = _once_call([ONCE_PY, "-c", code], timeout=60)
     path = (d.get("stdout") or "").strip().splitlines()[-1] if (d.get("stdout") or "").strip() else ""
     if not path:
         return "", {}
-    _bs = chr(92)
-    code2 = ("import json;d=json.load(open(r'%s',encoding='utf-8'));"
-             "print(json.dumps(d,ensure_ascii=False)[:400000])") % path.replace(_bs, _bs + _bs)
+    code2 = ("import json;d=json.load(open(%s,encoding='utf-8'));"
+             "print(json.dumps(d,ensure_ascii=False)[:400000])") % json.dumps(str(path))
     d2 = _once_call([ONCE_PY, "-c", code2], timeout=90)
     raw = (d2.get("stdout") or "").strip()
     return path, raw
@@ -7889,12 +8612,12 @@ def _dispatch_llm(chat_id, a, text):
             _items.append({"video": f,
                            "title": j.get("title") or ONCE_TITLE_OVERRIDE.get(chat_id) or ONCE_DEFAULT_TITLE,
                            "tags": j.get("tags") or ONCE_TAGS_OVERRIDE.get(chat_id) or ONCE_TAGS.split("|"),
-                           "task": _norm_task(j.get("task") or "") if j.get("task") else (ONCE_TASK_OVERRIDE.get(chat_id) or ONCE_TASK),
+                           "task": _norm_task(j.get("task") or "") if j.get("task") else "",
+                           "star": bool(j.get("task")),
                            "republish": f in _done})
         if not _items:
             reply(chat_id, "\u6ca1\u8ba4\u51fa\u8981\u53d1\u54ea\u51e0\u6761\uff0c\u8bf4\u5e8f\u53f7\u5427\u3002"); return True
-        if any(not j.get("task") for j in _jobs):
-            ONCE_MODE[chat_id] = "\u661f\u56fe"
+        ONCE_MODE[chat_id] = "\u661f\u56fe" if any(j.get("task") for j in _jobs) else "\u666e\u901a"
         ONCE_PENDING[chat_id] = {"items": _items}
         _render_pending(chat_id)
         return True
@@ -8096,7 +8819,11 @@ def handle(chat_id, text):
                              args=(chat_id, latest.get("batch_id")),
                              daemon=True).start()
         else:
-            threading.Thread(target=do_confirm, args=(chat_id,), daemon=True).start()
+            st = _consume_pending_for_chat(chat_id)
+            if not st:
+                reply(chat_id, "\u6ca1\u6709\u5f85\u786e\u8ba4\u7684\u53d1\u5e03\u3002\u5148\u53d1\u300c\u53d1\u5e03\u300d\u751f\u6210\u3002")
+            else:
+                threading.Thread(target=do_confirm, args=(chat_id, "", st), daemon=True).start()
         return
     if text == "1" or text.startswith("\u53d1\u5e03"):
         request_topics(chat_id, text)
@@ -8125,7 +8852,15 @@ def _claim_message(chat_id, message_id):
         # Keep claims across restarts. Uncertain/crashed work is never auto-replayed.
         if key in state:
             return False
-        state[key] = {'received_at': time.time()}
+        now = time.time()
+        if len(state) > 5000:
+            cutoff = now - 7 * 86400
+            state = {k: v for k, v in state.items()
+                     if isinstance(v, dict) and float(v.get('received_at') or 0) >= cutoff}
+            if len(state) > 5000:
+                items_sorted = sorted(state.items(), key=lambda kv: float((kv[1] or {}).get('received_at') or 0))
+                state = dict(items_sorted[-4000:])
+        state[key] = {'received_at': now}
         _dialog_write(path, state)
         return True
 

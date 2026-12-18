@@ -26,6 +26,8 @@ import json
 import time
 from pathlib import Path
 
+import contextlib
+
 from .errors import ConfigError, EXIT_GATE_RED
 from .jsonio import write_json, write_text_atomic
 from .minimal_xlsx import read_xlsx
@@ -152,7 +154,7 @@ def collect_offline(layout, xlsx_path, *, day=None, account=None, **kw):
             "outputs": write_outputs(layout, normalized, day=day)}
 
 
-def collect_via_cdp(layout, cdp_url=None, port=None, **kw):
+def collect_via_cdp(layout, cdp_url=None, port=None, env_id=None, lock_held=False, **kw):
     """Attach over CDP via Playwright and pull the same-origin export.
 
     Requires the customer's browser to already be open with the dedicated
@@ -160,7 +162,16 @@ def collect_via_cdp(layout, cdp_url=None, port=None, **kw):
     touches cookies.  Playwright is a Windows-machine dependency, so this path
     is a real-machine verification item.
     """
-    cdp_url = cdp_url or f"http://127.0.0.1:{port or DEFAULT_CDP_PORT}"
+    from .cli import resolve_env_id, acquire_env_lock
+    target_port = port
+    if not target_port and cdp_url:
+        m = re.search(r":(\d+)(?:/|$)", str(cdp_url))
+        if m:
+            target_port = int(m.group(1))
+    target_port = int(target_port or DEFAULT_CDP_PORT)
+    resolved_env_id = str(env_id) if env_id else resolve_env_id(
+        layout, env_id=env_id, cdp_url=cdp_url, port=target_port)
+    cdp_url = cdp_url or f"http://127.0.0.1:{target_port}"
     # The creator backend has shipped both 13- and 16-column exports.  The
     # offline importer stays strict by default, but the live path must accept
     # the real header and record it in evidence instead of refusing to collect.
@@ -171,40 +182,44 @@ def collect_via_cdp(layout, cdp_url=None, port=None, **kw):
         raise ConfigError(
             "当前运行环境缺少浏览器组件，暂时无法取数，请在客户机重试。",
             exit_code=EXIT_GATE_RED) from exc
-    with sync_playwright() as pw:
-        try:
-            browser = pw.chromium.connect_over_cdp(cdp_url)
-        except Exception as exc:
-            raise ConfigError(
-                "未检测到已登录的工作台，请先打开并登录后再取数。") from exc
-        contexts = browser.contexts
-        if not contexts:
-            raise ConfigError("未检测到已登录的工作台，请先打开并登录后再取数。")
-        page = _existing_site_page(contexts[0], "creator.douyin.com")
-        created_page = page is None
-        if page is None:
-            page = contexts[0].new_page()
-        try:
-            account = {}
+    lock_ctx = contextlib.nullcontext() if lock_held else acquire_env_lock(layout, resolved_env_id)
+    if lock_ctx is None:
+        raise ConfigError("当前浏览器环境正在发布或保活中，请稍后重试取数。")
+    with lock_ctx:
+        with sync_playwright() as pw:
             try:
-                info = page.request.get(
-                    f"https://{ACCOUNT_INFO_ENDPOINT}", timeout=15000)
-                if getattr(info, "ok", False):
-                    account = normalize_account(info.json())
-            except Exception:
-                account = {}
-            try:
-                response = page.request.get(
-                    f"https://{EXPORT_ENDPOINT}", timeout=120000)
+                browser = pw.chromium.connect_over_cdp(cdp_url)
             except Exception as exc:
                 raise ConfigError(
-                    "作品列表下载失败，请确认工作台已打开并登录。") from exc
-            body = response.body()
-            tmp = layout.run / "douyin-export.xlsx"
-            tmp.write_bytes(body)
-        finally:
-            if created_page:
-                page.close()
+                    "未检测到已登录的工作台，请先打开并登录后再取数。") from exc
+            contexts = browser.contexts
+            if not contexts:
+                raise ConfigError("未检测到已登录的工作台，请先打开并登录后再取数。")
+            page = _existing_site_page(contexts[0], "creator.douyin.com")
+            created_page = page is None
+            if page is None:
+                page = contexts[0].new_page()
+            try:
+                account = {}
+                try:
+                    info = page.request.get(
+                        f"https://{ACCOUNT_INFO_ENDPOINT}", timeout=15000)
+                    if getattr(info, "ok", False):
+                        account = normalize_account(info.json())
+                except Exception:
+                    account = {}
+                try:
+                    response = page.request.get(
+                        f"https://{EXPORT_ENDPOINT}", timeout=120000)
+                except Exception as exc:
+                    raise ConfigError(
+                        "作品列表下载失败，请确认工作台已打开并登录。") from exc
+                body = response.body()
+                tmp = layout.run / "douyin-export.xlsx"
+                tmp.write_bytes(body)
+            finally:
+                if created_page:
+                    page.close()
     result = collect_offline(layout, tmp, account=account, **kw)
     if account:
         result["normalized"]["account"] = account

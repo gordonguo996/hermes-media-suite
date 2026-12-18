@@ -5,6 +5,18 @@
 verification/disconnect faults remain latched until ledger consumption.
 The endpoint and ID schema require real-account + SMS validation; local
 Chromium fixtures do not prove platform or Windows acceptance.
+
+Large-upload CDP test stub notes (test_large_upload_cdp_1216.py):
+- FakeHandle.evaluate receives (script, key): first call defines window[key] /
+  window.top[key] and returns {ok, top_ok, type, accept}; cleanup call deletes
+  window[key] and window.top[key].
+- FakeSession stubs session.on("Runtime.executionContextCreated", handler)
+  plus FakeSession.send for Runtime.enable, Page.getFrameTree,
+  Runtime.evaluate(expression=f"window[{key!r}]", returnByValue=False,
+  contextId=...) -> {"result": {"objectId": ...}}, and
+  DOM.setFileInputFiles({"files": [...], "objectId": ...}) (when top_ok is
+  False and new_cdp_session(frame) raises, falls back to a page CDP session
+  bound via the frame's default execution contextId).
 """
 
 from __future__ import annotations
@@ -20,6 +32,7 @@ import hashlib
 import tempfile
 import shutil
 import threading
+import uuid
 from datetime import datetime, timezone
 import unicodedata
 from urllib.parse import parse_qs, urlparse
@@ -2056,11 +2069,44 @@ def _xingtu_modal_open(page):
     return False
 
 
+def _xingtu_portal_and_cards(page):
+    try:
+        handle = page.evaluate_handle("""({portalSel, cardSel, cardClassRe}) => {
+""" + xingtu_tasks.XINGTU_VISIBLE_CARD_NAME_JS + """
+          const portals = Array.from(document.querySelectorAll(portalSel))
+              .filter(el => __xingtuVisible(el) &&
+                  /\u661f\u56fe\u4efb\u52a1/.test(
+                      el.innerText || el.textContent || ''));
+          const roots = portals.filter(el => !portals.some(other =>
+              other !== el && other.contains(el)));
+          if (roots.length !== 1) return null;
+          const scope = roots[0];
+          const cards = __xingtuTaskCards(scope, cardSel, cardClassRe).filter(
+              card => (card.innerText || '').length < 800);
+          return {scope: scope, cards: cards};
+        }""", {"portalSel": XINGTU_PICKER_PORTAL_SELECTOR,
+                "cardSel": XINGTU_CARD_SELECTOR,
+                "cardClassRe": XINGTU_CARD_CLASS_RE})
+        portal = handle.evaluate_handle(
+            "v => v ? v.scope : null").as_element()
+        if portal is None:
+            return None, []
+        count = int(handle.evaluate("v => v ? v.cards.length : 0") or 0)
+        cards = []
+        for idx in range(max(0, count)):
+            el = handle.evaluate_handle(
+                "(v, i) => v.cards[i]", idx).as_element()
+            if el is not None:
+                cards.append(el)
+        return portal, cards
+    except Exception:
+        return None, []
+
+
 def _xingtu_card_rows(page):
     """SELECTION contract: cards inside the one visible star-task portal.
 
-    Each card also keeps ``data-xt-idx`` as a human/debug handle; selection
-    itself is bound to the portal/card identity markers below.
+    Selection is bound to ElementHandle references without mutating the DOM.
 
     The picker contract is deliberately separate from the mount contract in
     ``_xingtu_mount_contract``.  Selection cards live in ``.semi-portal``; if
@@ -2070,7 +2116,7 @@ def _xingtu_card_rows(page):
     a pickable task.
     """
     try:
-        return page.evaluate("""({portalSel, cardSel, cardClassRe, radioSel, titleSel}) => {
+        rows = page.evaluate("""({portalSel, cardSel, cardClassRe, radioSel, titleSel}) => {
 """ + xingtu_tasks.XINGTU_VISIBLE_CARD_NAME_JS + """
           const titleText = (el, card) => {
             if (!el || !__xingtuVisible(el)) return '';
@@ -2104,46 +2150,17 @@ def _xingtu_card_rows(page):
               other !== el && other.contains(el)));
           if (roots.length !== 1) return [];
           const scope = roots[0];
-          // DOM-object identity survives reads, but never transfers to a new
-          // portal/card even when a framework copies old data attributes.
-          const newIdentity = () => {
-            if (window.crypto && typeof window.crypto.randomUUID === 'function') {
-              try { return window.crypto.randomUUID(); } catch (err) {}
-            }
-            let hex = '';
-            for (let i = 0; i < 32; i++) {
-              hex += Math.floor(Math.random() * 16).toString(16);
-            }
-            return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' +
-                hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' +
-                hex.slice(20, 32);
-          };
-          const identity = el => {
-            if (!window.__xtIdentities) window.__xtIdentities = new WeakMap();
-            if (!window.__xtIdentities.has(el))
-              window.__xtIdentities.set(el, newIdentity());
-            return window.__xtIdentities.get(el);
-          };
-          const portalId = identity(scope);
-          scope.setAttribute('data-xt-portal-id', portalId);
           const cards = __xingtuTaskCards(scope, cardSel, cardClassRe).filter(card => {
             const text = card.innerText || '';
             return text.length < 800;
           });
           return cards.map((card, index) => {
-            // Deterministic handle for the click step: a document-wide nth()
-            // picks the page layout wrapper instead of the picker card.
-            const cardId = identity(card);
-            card.setAttribute('data-xt-idx', String(index));
-            card.setAttribute('data-xt-card-id', cardId);
             const radio = card.querySelector(radioSel);
             const visible = __xingtuVisible(card);
             const name = __xingtuCardName(card);
             const orderIds = __xingtuCardOrderIds(card);
             return {
               index: index,
-              portal_id: portalId,
-              card_id: cardId,
               name: name,
               titles: cardTitles(card),
               text: __xingtuVisibleText(card),
@@ -2160,6 +2177,15 @@ def _xingtu_card_rows(page):
                 "cardClassRe": XINGTU_CARD_CLASS_RE,
                 "radioSel": XINGTU_RADIO_SELECTOR,
                 "titleSel": XINGTU_TASK_TITLE_SELECTOR})
+        if not isinstance(rows, list) or not rows:
+            return []
+        portal_el, card_els = _xingtu_portal_and_cards(page)
+        if portal_el is not None and len(card_els) == len(rows):
+            for item, card_el in zip(rows, card_els):
+                if isinstance(item, dict):
+                    item["_portal_handle"] = portal_el
+                    item["_card_handle"] = card_el
+        return rows
     except Exception:
         return []
 
@@ -2495,16 +2521,37 @@ def _xingtu_row_matches(row, identity):
     return _xingtu_row_identity(row) == identity
 
 
+def _xingtu_same_element(first, second):
+    if first is None or second is None:
+        return False
+    if first is second:
+        return True
+    try:
+        return bool(first.evaluate("(a, b) => a === b", second))
+    except Exception:
+        return False
+
+
 def _xingtu_current_row(page, row):
     """Re-resolve *row* by identity; None when it is gone or ambiguous."""
     identity = _xingtu_row_identity(row)
     if not identity:
         return None
-    matches = [item for item in _xingtu_card_rows(page)
-               if _xingtu_row_matches(item, identity)
-               and row.get("portal_id") and row.get("card_id")
-               and item.get("portal_id") == row["portal_id"]
-               and item.get("card_id") == row["card_id"]]
+    portal_h = (row or {}).get("_portal_handle")
+    card_h = (row or {}).get("_card_handle")
+    rows = _xingtu_card_rows(page)
+    if portal_h is not None and card_h is not None:
+        matches = [item for item in rows
+                   if _xingtu_row_matches(item, identity)
+                   and _xingtu_same_element(item.get("_portal_handle"), portal_h)
+                   and _xingtu_same_element(item.get("_card_handle"), card_h)]
+    elif row.get("portal_id") and row.get("card_id"):
+        matches = [item for item in rows
+                   if _xingtu_row_matches(item, identity)
+                   and item.get("portal_id") == row["portal_id"]
+                   and item.get("card_id") == row["card_id"]]
+    else:
+        matches = [item for item in rows if _xingtu_row_matches(item, identity)]
     if len(matches) != 1:
         return None
     return matches[0]
@@ -2515,36 +2562,24 @@ def _xingtu_row_selected(page, row):
     return bool(current and current.get("checked"))
 
 
-def _xingtu_marked_row(page, portal_id, card_id):
-    """Read one card through the exact portal/card markers, never a fresh query."""
-    import re
-    values = (str(portal_id or ""), str(card_id or ""))
-    if not all(re.fullmatch(r"[0-9a-f-]{36}", value) for value in values):
+def _xingtu_marked_row(page, portal_handle, card_handle):
+    """Read one card through the exact portal/card ElementHandles."""
+    if portal_handle is None or card_handle is None:
         return None
     try:
-        value = page.evaluate("""({portalId, cardId, radioSel}) => {
+        value = card_handle.evaluate("""(card, {portal, radioSel}) => {
 """ + xingtu_tasks.XINGTU_VISIBLE_CARD_NAME_JS + r"""
-          const portals = Array.from(
-              document.querySelectorAll('[data-xt-portal-id]')).filter(
-              el => el.getAttribute('data-xt-portal-id') === portalId);
-          if (portals.length !== 1 || !__xingtuVisible(portals[0])) return null;
-          const cards = Array.from(
-              portals[0].querySelectorAll('[data-xt-card-id]')).filter(
-              el => el.getAttribute('data-xt-card-id') === cardId);
-          if (cards.length !== 1 || !__xingtuVisible(cards[0])) return null;
-          const card = cards[0];
-          if (!window.__xtIdentities ||
-              window.__xtIdentities.get(portals[0]) !== portalId ||
-              window.__xtIdentities.get(card) !== cardId) return null;
+          if (!card || !portal || !card.isConnected || !portal.isConnected)
+            return null;
+          if (!portal.contains(card) || !__xingtuVisible(portal) ||
+              !__xingtuVisible(card)) return null;
           const live = Array.from(document.querySelectorAll('.semi-portal'))
               .filter(el => __xingtuVisible(el) && /星图任务/.test(el.innerText || el.textContent || ''));
           const roots = live.filter(el => !live.some(other => other !== el && other.contains(el)));
-          if (roots.length !== 1 || roots[0] !== portals[0]) return null;
+          if (roots.length !== 1 || roots[0] !== portal) return null;
           const radio = card.querySelector(radioSel);
           const orderIds = __xingtuCardOrderIds(card);
           return {
-            portal_id: portalId,
-            card_id: cardId,
             name: __xingtuCardName(card) || __xingtuNormalize(
                 __xingtuVisibleText(card)),
             text: __xingtuVisibleText(card),
@@ -2555,11 +2590,14 @@ def _xingtu_marked_row(page, portal_id, card_id):
                 'input[type=radio]:checked, [aria-checked="true"], [aria-selected="true"]'),
             visible: true
           };
-        }""", {"portalId": values[0], "cardId": values[1],
-                "radioSel": XINGTU_RADIO_SELECTOR})
+        }""", {"portal": portal_handle, "radioSel": XINGTU_RADIO_SELECTOR})
     except Exception:
         return None
-    return value if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        return None
+    value["_portal_handle"] = portal_handle
+    value["_card_handle"] = card_handle
+    return value
 
 
 def _xingtu_select_fill_row(page, row, *, wait_for_selection=True):
@@ -2569,25 +2607,27 @@ def _xingtu_select_fill_row(page, row, *, wait_for_selection=True):
     current = _xingtu_current_row(page, row)
     if current is None:
         return None
-    import re
-    portal_id, card_id = current["portal_id"], current["card_id"]
-    if not all(re.fullmatch(r"[0-9a-f-]{36}", value) for value in (portal_id, card_id)):
-        return None
-    portal = page.locator('[data-xt-portal-id="%s"]' % portal_id)
-    card = portal.locator('[data-xt-card-id="%s"]' % card_id)
-    if portal.count() != 1 or card.count() != 1:
-        return None
-    card = card.element_handle()
-    if card is None or not card.evaluate("""(el, ids) => el.isConnected &&
-        window.__xtIdentities && window.__xtIdentities.get(el) === ids[1] &&
-        window.__xtIdentities.get(el.closest('[data-xt-portal-id]')) === ids[0]
-        """, [portal_id, card_id]):
+    portal = current.get("_portal_handle")
+    card = current.get("_card_handle")
+    if portal is None or card is None:
+        portal_el, card_els = _xingtu_portal_and_cards(page)
+        idx = current.get("index")
+        if portal_el is None or not isinstance(idx, int) or idx < 0 or idx >= len(card_els):
+            return None
+        portal, card = portal_el, card_els[idx]
+    try:
+        connected = bool(card.evaluate(
+            "(el, p) => !!(el && p && el.isConnected && p.isConnected && p.contains(el))",
+            portal))
+    except Exception:
+        connected = False
+    if not connected:
         return None
     radio = card.query_selector(XINGTU_RADIO_SELECTOR)
     radio_label = card.query_selector("label.semi-radio")
 
     def selected_card():
-        fresh = _xingtu_marked_row(page, portal_id, card_id)
+        fresh = _xingtu_marked_row(page, portal, card)
         return fresh if (fresh and fresh.get("checked") and
                          _xingtu_row_identity(fresh) == _xingtu_row_identity(current)) else None
 
@@ -2623,15 +2663,16 @@ def _xingtu_confirm_picker(page, timeout, row=None):
     if _wait_for(lambda: not _xingtu_modal_open(page), page,
                  timeout=close_timeout):
         return True
-    if not row or not _xingtu_current_row(page, row):
+    current = _xingtu_current_row(page, row) if row else None
+    if not current:
         return False
-    portal = page.locator('[data-xt-portal-id="%s"]' % row["portal_id"])
-    if portal.count() != 1:
+    portal_handle = current.get("_portal_handle")
+    if portal_handle is None:
+        portal_handle, _ = _xingtu_portal_and_cards(page)
+    if portal_handle is None:
         return False
-    confirm = portal.locator('button')
     confirm_locator = None
-    for index in range(confirm.count()):
-        item = confirm.nth(index)
+    for item in (portal_handle.query_selector_all('button') or []):
         try:
             if item.is_visible() and "\u786e\u5b9a" in str(item.inner_text() or ""):
                 confirm_locator = item
@@ -3020,15 +3061,16 @@ def select_publish_xingtu_task(page, task, *, driver=None, mode="publish",
                 "selected star task order_id %r does not match %r"
                 % (selected_order, order_id))
 
-    if not _xingtu_current_row(page, selected):
+    current_selected = _xingtu_current_row(page, selected)
+    if not current_selected:
         raise xingtu_tasks.XingtuTaskNotAttached("selected portal/card was replaced")
-    portal = page.locator('[data-xt-portal-id="%s"]' % selected["portal_id"])
-    if portal.count() != 1:
+    portal_handle = current_selected.get("_portal_handle")
+    if portal_handle is None:
+        portal_handle, _ = _xingtu_portal_and_cards(page)
+    if portal_handle is None:
         raise xingtu_tasks.XingtuTaskNotAttached("selected portal is ambiguous")
-    confirm = portal.locator('button')
     confirm_locator = None
-    for index in range(confirm.count()):
-        item = confirm.nth(index)
+    for item in (portal_handle.query_selector_all('button') or []):
         try:
             if item.is_visible() and "\u786e\u5b9a" in str(item.inner_text() or ""):
                 confirm_locator = item
@@ -3203,6 +3245,10 @@ class NullDriver:
         self.calls = []
         self.platform_work_id = platform_work_id
         self.fail_on_publish = fail_on_publish
+        self.submit_attempted = False
+        self.account_hold_required = False
+        self.account_hold_kind = None
+        self.account_hold_reason = None
 
     def fill(self, plan):
         self.calls.append(("fill", plan.get("plan_id")))
@@ -3244,6 +3290,11 @@ class PlaywrightDriver:
         self.verification_detect_seconds = verification_detect_seconds
         self.qr_wait_seconds = qr_wait_seconds
         self.last_evidence = []
+        self.submit_attempted = False
+        self.account_hold_required = False
+        self.account_hold_kind = None
+        self.account_hold_reason = None
+        self.account_hold_error = None
         self._filled = False
         self.topic_mode = None
         self.topic_modes = []
@@ -3341,6 +3392,11 @@ class PlaywrightDriver:
         except Exception as exc:
             # 不能退到 browser.new_page()（新 context 没有账号 cookie）
             raise GateRed("\u65b0\u5efa\u53d1\u5e03\u9875\u5931\u8d25\uff1a" + type(exc).__name__ + ": " + str(exc))
+        owned = getattr(self, "_owned_pages", None)
+        if owned is None:
+            owned = set()
+            self._owned_pages = owned
+        owned.add(page)
         self._progress("page.new_clean_page")
         return page
 
@@ -3361,8 +3417,7 @@ class PlaywrightDriver:
             return result
 
         creator_pages = [(index, page) for index, page in enumerate(pages)
-                         if page is getattr(self, "_page", None)
-                         and _is_creator_page_url(_page_url_value(page))]
+                         if _is_creator_page_url(_page_url_value(page))]
         result["creator_pages"] = [_page_url_value(page)
                                    for _index, page in creator_pages]
         if len(creator_pages) <= 1:
@@ -3371,13 +3426,20 @@ class PlaywrightDriver:
             return result
 
         selected = getattr(self, "_page", None)
+        owned = set(getattr(self, "_owned_pages", None) or ())
+        if selected is not None:
+            owned.add(selected)
         keep = (selected if any(page is selected for _index, page in creator_pages)
                 else creator_pages[0][1])
         result["kept"] = _page_url_value(keep)
+        result["skipped"] = []
         for _index, page in creator_pages:
             if page is keep:
                 continue
             url = _page_url_value(page)
+            if page not in owned:
+                result["skipped"].append(url)
+                continue
             try:
                 page.close()
             except Exception as exc:
@@ -3412,10 +3474,13 @@ class PlaywrightDriver:
             result["error"] = type(exc).__name__ + ": " + str(exc)
             return result
         current = getattr(self, "_page", None)
+        owned = set(getattr(self, "_owned_pages", None) or ())
+        if current is not None:
+            owned.add(current)
+        result["skipped"] = []
         for host in tuple(hosts or self.AUTOMATION_HOSTS):
             same = [page for page in pages
-                    if page is current
-                    and _host_of_url(_page_url_value(page)) == host]
+                    if _host_of_url(_page_url_value(page)) == host]
             if len(same) <= 1:
                 if same:
                     result["kept"][host] = _page_url_value(same[0])
@@ -3426,6 +3491,9 @@ class PlaywrightDriver:
                 if page is keep:
                     continue
                 url = _page_url_value(page)
+                if page not in owned:
+                    result["skipped"].append(url)
+                    continue
                 try:
                     page.close()
                 except Exception as exc:
@@ -3705,7 +3773,8 @@ class PlaywrightDriver:
                 self._progress("upload.input.scanned", total=1,
                                picked=candidates[0]["index"])
                 self._upload_input_pick = {"frame": candidates[0]["frame"],
-                                           "index": candidates[0]["index"]}
+                                           "index": candidates[0]["index"],
+                                           "accept": candidates[0]["accept"]}
                 return candidates[0]["node"], "input[type=file]", snapshot
             if len(candidates) > 1:
                 visible = [item for item in candidates if item["visible"]]
@@ -3715,7 +3784,8 @@ class PlaywrightDriver:
                                    picked=visible[0]["index"],
                                    visible_only=True)
                     self._upload_input_pick = {"frame": visible[0]["frame"],
-                                               "index": visible[0]["index"]}
+                                               "index": visible[0]["index"],
+                                               "accept": visible[0]["accept"]}
                     return visible[0]["node"], "input[type=file]", snapshot
                 self._progress("upload.input.ambiguous", **snapshot)
                 self._fail("\u9875\u9762\u4e0a\u6709\u591a\u4e2a\u53ef\u7528\u7684"
@@ -3736,23 +3806,6 @@ class PlaywrightDriver:
             # wait-ok: poll
             time.sleep(0.5)
 
-    @staticmethod
-    def _cdp_find_node_id(node, marker):
-        """Walk a CDP node tree (shadow roots + iframes) for our marker."""
-        attrs = (node or {}).get("attributes") or []
-        for pos in range(0, len(attrs) - 1, 2):
-            if attrs[pos] == "data-hl-upload" and attrs[pos + 1] == marker:
-                return node.get("nodeId")
-        for key in ("children", "shadowRoots"):
-            for child in (node or {}).get(key) or []:
-                found = PlaywrightDriver._cdp_find_node_id(child, marker)
-                if found:
-                    return found
-        document = (node or {}).get("contentDocument")
-        if document:
-            return PlaywrightDriver._cdp_find_node_id(document, marker)
-        return None
-
     def _set_input_files_cdp(self, locator, media):
         """Attach a local file through CDP so size is not capped at 50MB.
 
@@ -3761,46 +3814,166 @@ class PlaywrightDriver:
         is not co-located ("Cannot transfer files larger than 50Mb").  The
         browser runs on this same machine, so CDP ``DOM.setFileInputFiles``
         can hand it the path directly and Chrome reads the file itself.
-
-        The node is located by tagging the element through the same locator
-        playwright already resolved, then finding that marker in the pierced
-        CDP tree -- no selector re-query, so shadow DOM and iframes are safe.
         """
         pick = getattr(self, "_upload_input_pick", None) or {}
         frames = _page_frames(self._page)
         frame_index = int(pick.get("frame") or 0)
-        if frame_index >= len(frames):
+        if frame_index < 0 or frame_index >= len(frames):
             raise RuntimeError("cdp_frame_missing")
         frame = frames[frame_index]
-        marker = "hl%d" % int(time.time() * 1000)
         handle = locator.element_handle()
         if handle is None:
             raise RuntimeError("cdp_handle_missing")
+        key = "__winport_up_" + uuid.uuid4().hex
         session = None
+        installed = False
         try:
-            handle.evaluate(
-                "(el, m) => el.setAttribute('data-hl-upload', m)", marker)
-            session = self._page.context.new_cdp_session(frame)
-            session.send("DOM.enable")
-            doc = session.send("DOM.getDocument", {"depth": -1,
-                                                  "pierce": True})
-            node_id = self._cdp_find_node_id((doc or {}).get("root"), marker)
-            if not node_id:
+            try:
+                handle_info = handle.evaluate(
+                    """(el, key) => {
+                      if (!el || !el.isConnected) return {ok: false};
+                      if (String(el.tagName || '').toLowerCase() !== 'input') return {ok: false};
+                      const doc = el.ownerDocument;
+                      const win = doc && doc.defaultView;
+                      if (!win) return {ok: false};
+                      const type = String(el.getAttribute('type') || el.type || '').toLowerCase();
+                      const accept = String(el.getAttribute('accept') || el.accept || '').toLowerCase();
+                      try {
+                        Object.defineProperty(win, key, {value: el, configurable: true});
+                      } catch (e) {
+                        return {ok: false};
+                      }
+                      if (win[key] !== el) {
+                        try { delete win[key]; } catch (e) {}
+                        return {ok: false};
+                      }
+                      let topOk = false;
+                      try {
+                        if (win.top === win) {
+                          topOk = true;
+                        } else if (win.top) {
+                          Object.defineProperty(win.top, key, {value: el, configurable: true});
+                          topOk = (win.top[key] === el);
+                          if (!topOk) {
+                            try { delete win.top[key]; } catch (e) {}
+                          }
+                        }
+                      } catch (e) {
+                        topOk = false;
+                      }
+                      return {ok: true, top_ok: topOk, type: type, accept: accept};
+                    }""",
+                    key,
+                )
+            except Exception as exc:
+                raise RuntimeError("cdp_handle_missing") from exc
+            if not isinstance(handle_info, dict) or not handle_info.get("ok"):
                 raise RuntimeError("cdp_input_missing")
-            session.send("DOM.setFileInputFiles",
-                         {"files": [os.path.abspath(str(media))],
-                          "nodeId": node_id})
+            installed = True
+            if handle_info.get("type") != "file":
+                raise RuntimeError("cdp_handle_not_file_input")
+            expected_accept = str(pick.get("accept") or "").lower()
+            actual_accept = str(handle_info.get("accept") or "").lower()
+            if expected_accept and ("video" not in actual_accept
+                                    or not actual_accept.startswith(expected_accept)):
+                raise RuntimeError("cdp_accept_mismatch")
+            eval_params = {"expression": f"window[{key!r}]", "returnByValue": False}
+            if frame_index == 0 or handle_info.get("top_ok"):
+                target = frame if frame_index == 0 else self._page
+                try:
+                    session = self._page.context.new_cdp_session(target)
+                except Exception as exc:
+                    raise RuntimeError("cdp_frame_missing") from exc
+            else:
+                try:
+                    session = self._page.context.new_cdp_session(frame)
+                except Exception:
+                    try:
+                        session = self._page.context.new_cdp_session(self._page)
+                    except Exception as exc:
+                        raise RuntimeError("cdp_frame_missing") from exc
+                    frame_url = _frame_url_value(frame)
+                    if not frame_url:
+                        raise RuntimeError("cdp_frame_missing")
+                    tree_res = session.send("Page.getFrameTree") or {}
+                    matched_ids = []
+
+                    def _walk_frames(node):
+                        if not isinstance(node, dict):
+                            return
+                        f_info = node.get("frame") or {}
+                        if f_info.get("url") == frame_url and f_info.get("id"):
+                            matched_ids.append(str(f_info["id"]))
+                        for child in node.get("childFrames") or ():
+                            _walk_frames(child)
+
+                    _walk_frames(tree_res.get("frameTree"))
+                    if not matched_ids:
+                        raise RuntimeError("cdp_frame_missing")
+                    if len(matched_ids) > 1:
+                        raise RuntimeError("cdp_frame_ambiguous")
+                    target_frame_id = matched_ids[0]
+                    contexts = []
+
+                    def _on_ctx(params):
+                        ctx = (params or {}).get("context")
+                        if isinstance(ctx, dict):
+                            contexts.append(ctx)
+
+                    try:
+                        session.on("Runtime.executionContextCreated", _on_ctx)
+                    except Exception:
+                        pass
+                    session.send("Runtime.enable")
+                    context_id = None
+                    deadline = time.monotonic() + 1.0
+                    while True:
+                        for ctx in list(contexts):
+                            aux = ctx.get("auxData") or {}
+                            if (aux.get("frameId") == target_frame_id
+                                    and aux.get("isDefault")
+                                    and ctx.get("id") is not None):
+                                context_id = ctx["id"]
+                                break
+                        if context_id is not None or time.monotonic() >= deadline:
+                            break
+                        # wait-ok: poll
+                        time.sleep(0.05)
+                    if context_id is None:
+                        raise RuntimeError("cdp_frame_missing")
+                    eval_params["contextId"] = context_id
+            eval_res = session.send("Runtime.evaluate", eval_params) or {}
+            object_id = (eval_res.get("result") or {}).get("objectId")
+            if not object_id:
+                raise RuntimeError("cdp_input_missing")
+            session.send(
+                "DOM.setFileInputFiles",
+                {"files": [os.path.abspath(str(media))], "objectId": object_id},
+            )
         finally:
+            if installed:
+                try:
+                    handle.evaluate(
+                        """(el, key) => {
+                          try {
+                            const win = el && el.ownerDocument && el.ownerDocument.defaultView;
+                            if (win) {
+                              try { delete win[key]; } catch (e) {}
+                              try { if (win.top) delete win.top[key]; } catch (e) {}
+                            }
+                          } catch (e) {}
+                          try { delete window[key]; } catch (e) {}
+                          try { if (window.top) delete window.top[key]; } catch (e) {}
+                        }""",
+                        key,
+                    )
+                except Exception:
+                    pass
             if session is not None:
                 try:
                     session.detach()
                 except Exception:
                     pass
-            try:
-                handle.evaluate(
-                    "(el) => el.removeAttribute('data-hl-upload')")
-            except Exception:
-                pass
 
     def _upload_navigation_timeout_seconds(self):
         settings = getattr(self, "settings", None) or {}
@@ -3850,12 +4023,16 @@ class PlaywrightDriver:
 
     def _apply_hold(self, reason, step, extra, *, kind=None):
         kind = self._classify_hold_kind(reason, step, extra, kind)
-        if getattr(self, "_pre_submit", False) and kind not in PRE_SUBMIT_FREEZE_KINDS:
-            # Before the publish click nothing was submitted, so an ordinary
-            # fill failure only recycles its ledger reservation and leaves the
-            # channel open.  Account-level stops are the exception above: they
-            # must hold the channel even though the reservation is recycled.
-            return
+        if getattr(self, "_pre_submit", False):
+            if kind not in PRE_SUBMIT_FREEZE_KINDS:
+                # Before the publish click nothing was submitted, so an ordinary
+                # fill failure only recycles its ledger reservation and leaves the
+                # channel open.  Account-level stops are the exception above: they
+                # must hold the channel even though the reservation is recycled.
+                return
+            self.account_hold_required = True
+            self.account_hold_kind = kind
+            self.account_hold_reason = str(reason)
         if (getattr(self, "_hold_store", None) is None
                 or getattr(getattr(self, "channel", None), "channel_id", None) is None):
             return
@@ -8074,9 +8251,6 @@ class PlaywrightDriver:
               selected: markerSelected(el)
             });
           };
-          doc.querySelectorAll('[data-cover-frame-candidate]').forEach(
-              el => el.removeAttribute('data-cover-frame-candidate'));
-
           // Primary live-DOM contract: one global query, no panel/text scope.
           Array.from(doc.querySelectorAll('div[class*="profileCover"]'))
               .forEach(el => {
@@ -8138,8 +8312,6 @@ class PlaywrightDriver:
 
           entries.forEach((entry, index) => {
             entry.index = index;
-            entry.el.setAttribute('data-cover-frame-candidate',
-                                  String(index));
           });
           let selectedIndex = -1;
           entries.forEach((entry, index) => {
@@ -8170,18 +8342,31 @@ class PlaywrightDriver:
               parent_class: entry.parent_class,
               borderColor: entry.borderColor, boxShadow: entry.boxShadow,
               style_signature: entry.style_signature
-            }))
+            })),
+            elements: entries.map(entry => entry.el)
           };
         }"""
         timeout = self._cover_eval_timeout_ms()
         last = dict(empty)
+        self._cover_frame_handles = {}
         for frame_index, frame in enumerate(_page_frames(self._page)):
             if not _cover_frame_usable(frame):
                 continue
+            handle = None
             try:
-                value = frame.locator("body").evaluate(
-                    script, list(COVER_FRAME_SECTION_SPECS),
-                    timeout=timeout)
+                body = frame.locator("body")
+                if hasattr(body, "evaluate_handle"):
+                    handle = body.evaluate_handle(
+                        script, list(COVER_FRAME_SECTION_SPECS),
+                        timeout=timeout)
+                    value = handle.evaluate(
+                        "v => v ? {count: v.count, selected_index: v.selected_index, "
+                        "section: v.section, mode: v.mode, sections: v.sections, "
+                        "items: v.items} : null")
+                else:
+                    value = body.evaluate(
+                        script, list(COVER_FRAME_SECTION_SPECS),
+                        timeout=timeout)
             except Exception:
                 continue
             if not isinstance(value, dict):
@@ -8199,6 +8384,16 @@ class PlaywrightDriver:
             value.setdefault("items", [])
             value["frame"] = frame_index
             if value["count"]:
+                if handle is not None:
+                    handles = []
+                    for idx in range(value["count"]):
+                        try:
+                            el = handle.evaluate_handle(
+                                "(v, i) => v.elements[i]", idx).as_element()
+                        except Exception:
+                            el = None
+                        handles.append(el)
+                    self._cover_frame_handles[frame_index] = handles
                 if log:
                     self._cover_frame_scan(value, frame_index)
                 return value
@@ -8209,21 +8404,19 @@ class PlaywrightDriver:
         return last
 
     def _cover_frame_candidate(self, frame_index, index):
-        """Resolve a marked frame inside the frame that produced the scan."""
+        """Resolve a scanned frame ElementHandle without mutating DOM."""
         frames = _page_frames(self._page)
         if frame_index < 0 or frame_index >= len(frames):
             return None
         frame = frames[frame_index]
         if not _cover_frame_usable(frame):
             return None
-        selector = '[data-cover-frame-candidate="%d"]' % int(index)
-        try:
-            matches = frame.locator(selector)
-            if not int(matches.count()):
-                return None
-            return matches.first
-        except Exception:
-            return None
+        handles = (getattr(self, "_cover_frame_handles", None) or {}).get(
+            frame_index) or []
+        idx = int(index)
+        if 0 <= idx < len(handles) and handles[idx] is not None:
+            return handles[idx]
+        return None
 
     def _select_default_cover_frame(self, *, fail_closed=True):
         """Click recommended frames; selection state is best effort.
@@ -10112,6 +10305,11 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
                 approval_record=None, approval_preview=None,
                 approval_refresh=None, final_check=None,
                 republish_confirmed=False) -> dict:
+    driver.submit_attempted = False
+    driver.account_hold_required = False
+    driver.account_hold_kind = None
+    driver.account_hold_reason = None
+    driver.account_hold_error = None
     driver._pre_submit = False
     driver._pre_submit_failed = False
     simulated = bool(getattr(driver, "simulated", False))
@@ -10260,6 +10458,7 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
         raise
     except BaseException as exc:
         if getattr(driver, "_click_failed", False):
+            driver.submit_attempted = True
             ledger.mark_unknown(key, "click failed twice during fill")
             freeze_execution_failure(exc, step="fill_unknown")
         else:
@@ -10283,29 +10482,46 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
                 # The reservation is gone, but an account-level stop (captcha,
                 # SMS, risk control, lost login) must still freeze the channel:
                 # otherwise every queued task walks into the same wall.
-                try:
-                    pre_kind = classify_fault({"reason": str(exc), "step": "fill"})
-                except Exception:
-                    pre_kind = None
-                if pre_kind in PRE_SUBMIT_FREEZE_KINDS:
+                pre_kind = getattr(driver, "account_hold_kind", None)
+                if pre_kind not in PRE_SUBMIT_FREEZE_KINDS:
+                    try:
+                        pre_kind = classify_fault({"reason": str(exc), "step": "fill"})
+                    except Exception:
+                        pre_kind = None
+                if (getattr(driver, "account_hold_required", False)
+                        or pre_kind in PRE_SUBMIT_FREEZE_KINDS):
+                    pre_kind = (pre_kind if pre_kind in PRE_SUBMIT_FREEZE_KINDS
+                                else RISK_CONTROL)
+                    driver.account_hold_required = True
+                    driver.account_hold_kind = pre_kind
+                    driver.account_hold_reason = (
+                        getattr(driver, "account_hold_reason", None) or str(exc))
+                    # Clear _pre_submit_failed so outer callers (cli.py) do not
+                    # skip channel freezing; submit_attempted stays False.
+                    driver._pre_submit_failed = False
                     driver._pre_submit = False
                     held = False
+                    hold_error = None
                     store = getattr(driver, "_hold_store", None)
                     channel_id = getattr(getattr(driver, "channel", None), "channel_id", None)
                     if store is not None and channel_id:
                         try:
                             held = store.get(channel_id) is not None
-                        except Exception:
+                        except BaseException as store_exc:
+                            hold_error = store_exc
                             held = False
                     apply_hold = getattr(driver, "_apply_hold", None)
                     if not held and callable(apply_hold):
                         try:
-                            apply_hold(str(exc), "fill", {"code": pre_kind},
-                                       kind=pre_kind)
-                        except Exception:
-                            freeze_execution_failure(exc, step="fill_account_hold")
-                    elif not held:
-                        freeze_execution_failure(exc, step="fill_account_hold")
+                            apply_hold(driver.account_hold_reason, "fill",
+                                       {"code": pre_kind}, kind=pre_kind)
+                            if store is not None and channel_id:
+                                held = store.get(channel_id) is not None
+                        except BaseException as store_exc:
+                            hold_error = store_exc
+                    if hold_error is not None:
+                        driver.account_hold_error = hold_error
+                        raise hold_error from exc
         raise
     finally:
         driver._pre_submit = False
@@ -10315,12 +10531,17 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
     if not simulated and not getattr(driver, "allow_submit", False):
         ledger.recycle_zombie(key, reason="explicit no-submit mode")
         raise NoSubmitExit("--allow-submit \u672a\u5f00\u542f\uff1b\u8868\u5355\u5b8c\u6210\uff0c\u672a\u70b9\u51fb\u53d1\u5e03")
-    try:
-        if not simulated and not driver.verify_form(plan):
-            raise GateRed("\u6700\u7ec8 DOM \u56de\u8bfb\u5931\u8d25")
-    except BaseException as exc:
-        freeze_execution_failure(exc, step="pre_submit_unknown")
-        raise
+    if not simulated:
+        try:
+            if not driver.verify_form(plan):
+                raise GateRed("\u6700\u7ec8 DOM \u56de\u8bfb\u5931\u8d25")
+        except BaseException:
+            driver._pre_submit_failed = True
+            try:
+                ledger.recycle_zombie(key, reason="pre-submit final verify failed")
+            except Exception:
+                driver._pre_submit_failed = False
+            raise
     intent_written = False
     def before_submit():
         nonlocal intent_written
@@ -10333,6 +10554,7 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
         if not intent_written:
             ledger.mark_submit_intent(key, attempt_id=getattr(getattr(driver, "upload_attempt", None), "attempt_id", None))
             intent_written = True
+        driver.submit_attempted = True
     driver.before_submit = before_submit
     driver.bind_submission = lambda creation, video: ledger.bind_submission(key, creation, video)
     try:
@@ -10354,11 +10576,6 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
             raise GateRed("publish result UNKNOWN: work id without this attempt's receipt")
         if work_id and receipt_proof and not simulated:
             driver.confirm_publish_evidence(plan, str(work_id))
-        if xingtu_task:
-            record_used = getattr(driver, "record_xingtu_publish", None)
-            if callable(record_used):
-                record_used(plan, {"platform_work_id": str(work_id or ""),
-                                   "signal": (evidence or {}).get("signal")})
         if work_id and receipt_proof:
             ledger.consume(key, str(work_id),
                            before_consume=(lambda: driver.confirm_publish_evidence(plan, str(work_id))) if not simulated else None,
@@ -10378,14 +10595,27 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
     except BaseException as exc:
         ledger_failure = None
         if intent_written or getattr(driver, "_click_failed", False):
+            driver.submit_attempted = True
             # If the write fails, durable SUBMIT_INTENT still prevents replay.
             try:
                 ledger.mark_unknown(
                     key, "submit/readback interrupted; reconcile before any retry")
             except BaseException as ledger_exc:
                 ledger_failure = ledger_exc
-        freeze_execution_failure(
-            exc, step="publish_unknown" if intent_written else "pre_submit_unknown")
+            freeze_execution_failure(exc, step="publish_unknown")
+        else:
+            # Authorization / final_check / receipt refusal happened before
+            # SUBMIT_INTENT and before the real click: nothing was submitted.
+            driver._pre_submit_failed = True
+            recycled = False
+            try:
+                recycled = ledger.recycle_zombie(
+                    key, reason="pre-submit gate: " + type(exc).__name__)
+            except Exception:
+                recycled = False
+            if not recycled:
+                driver._pre_submit_failed = False
+                freeze_execution_failure(exc, step="pre_submit_recycle_failed")
         if ledger_failure is not None:
             raise ledger_failure from exc
         raise
@@ -10394,10 +10624,21 @@ def run_publish(plan, driver, ledger: Stage2Ledger, *, mode=MODE_FILL,
         driver.bind_submission = None
         finish = getattr(driver, "finish_publish_observation", None)
         if callable(finish): finish()
+    warnings = []
+    if xingtu_task:
+        record_used = getattr(driver, "record_xingtu_publish", None)
+        if callable(record_used):
+            try:
+                record_used(plan, {"platform_work_id": str(work_id or ""),
+                                   "signal": (evidence or {}).get("signal")})
+            except Exception:
+                warnings.append("XINGTU_DEDUP_LEDGER_APPEND_FAILED")
     result.update(published=True, platform_work_id=str(work_id or ""),
                   work_id=str(work_id or ""), submit_attempts=1,
                   republish=bool(republish_confirmed),
                   evidence=list(getattr(driver, "last_evidence", []) or []))
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 

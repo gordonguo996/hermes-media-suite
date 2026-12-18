@@ -325,6 +325,70 @@ def _start_agentpoll(layout, logger, *, start_remote=True):
     return poller
 
 
+def _poller_alive(poller) -> bool:
+    stop_ev = getattr(poller, "stop_event", None) or getattr(poller, "_stop_event", None)
+    if stop_ev is not None and callable(getattr(stop_ev, "is_set", None)) and stop_ev.is_set():
+        return False
+    thread = getattr(poller, "thread", None) or getattr(poller, "_thread", None)
+    if thread is not None and callable(getattr(thread, "is_alive", None)):
+        return bool(thread.is_alive())
+    return True
+
+
+def _drain_and_stop_poller(poller, timeout: float) -> bool:
+    begin_fn = getattr(poller, "begin_drain", None)
+    if callable(begin_fn):
+        try:
+            drained = begin_fn(wait=True, timeout=timeout)
+        except TypeError:
+            try:
+                drained = begin_fn(timeout=timeout)
+            except TypeError:
+                drained = begin_fn()
+        if drained is False:
+            return False
+    else:
+        drain_fn = getattr(poller, "start_draining", None) or getattr(poller, "drain", None)
+        if callable(drain_fn):
+            drain_fn()
+        else:
+            setattr(poller, "draining", True)
+    try:
+        stopped = poller.stop(wait=True, timeout=timeout)
+    except TypeError:
+        poller.stop()
+        thread = getattr(poller, "thread", None)
+        if (thread is not None and thread.is_alive()
+                and thread is not threading.current_thread()):
+            thread.join(timeout)
+        stopped = thread is None or not thread.is_alive()
+    return stopped is not False
+
+
+def _resume_poller_from_drain(poller, layout, logger, poller_slot=None,
+                              start_poller=None):
+    resume_fn = (getattr(poller, "cancel_drain", None)
+                 or getattr(poller, "resume_from_drain", None)
+                 or getattr(poller, "resume", None))
+    if callable(resume_fn):
+        try:
+            resume_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("agentpoll resume failed: %s", exc)
+    else:
+        try:
+            setattr(poller, "draining", False)
+        except Exception:  # noqa: BLE001
+            pass
+    if poller is not None and _poller_alive(poller):
+        return poller
+    starter = start_poller or (lambda ly, lg: _start_agentpoll(ly, lg, start_remote=True))
+    restarted = starter(layout, logger)
+    if poller_slot is not None and restarted is not None:
+        poller_slot["poller"] = restarted
+    return restarted
+
+
 def _restart_agentpoll(layout, logger, poller_slot, start_poller=None):
     """Stop the active poller, then start a fresh one from control.json.
 
@@ -346,22 +410,23 @@ def _restart_agentpoll(layout, logger, poller_slot, start_poller=None):
             # duplicate; when no poller existed yet, this is the first start.
             start_poller = (_default_start if old is not None
                             else _start_agentpoll)
-        poller_slot["poller"] = None
         if old is not None:
             try:
-                old.stop()
+                drained = _drain_and_stop_poller(old, 5.0)
             except Exception as exc:  # noqa: BLE001 - report, never silent
-                poller_slot["poller"] = old
+                _resume_poller_from_drain(old, layout, logger, poller_slot,
+                                          start_poller=_default_start)
                 reason = f"停止旧接入服务失败：{type(exc).__name__}: {exc}"
                 _write_control_status(layout, logger, "error", reason)
                 return {"ok": False, "reason": reason}
-            thread = getattr(old, "thread", None)
-            if (thread is not None and thread.is_alive()
-                    and thread is not threading.current_thread()):
-                try:
-                    thread.join(5.0)
-                except Exception:  # noqa: BLE001 - restart must still proceed
-                    pass
+            if not drained:
+                _resume_poller_from_drain(old, layout, logger, poller_slot,
+                                          start_poller=_default_start)
+                reason = "旧接入服务仍有进行中的任务未排空，暂不切换实例"
+                logger.warning("agentpoll restart deferred: old poller did not drain")
+                _write_control_status(layout, logger, "error", reason)
+                return {"ok": False, "reason": reason}
+        poller_slot["poller"] = None
         new_poller = start_poller(layout, logger)
         if new_poller is None:
             marker = _agentpoll_marker(layout)
@@ -434,7 +499,10 @@ def _control_recheck_once(layout, logger, poller_slot, stop_event=None):
         poller = _start_agentpoll(layout, logger)
         if poller is not None:
             if stop_event is not None and stop_event.is_set():
-                poller.stop()
+                try:
+                    poller.stop(wait=True)
+                except TypeError:
+                    poller.stop()
                 return "stopped"
             poller_slot["poller"] = poller
             return "started"
@@ -554,15 +622,41 @@ def _run_agent(layout, logger, args) -> int:
                 args=(layout, logger, control_recheck_stop, agentpoll_slot),
                 name="control-recheck", daemon=True).start()
 
-    def _stop_agentpoll():
+    def _stop_agentpoll(timeout=30.0) -> bool:
         nonlocal agentpoll
-        control_recheck_stop.set()
         with _AGENTPOLL_RESTART_LOCK:
             poller = agentpoll_slot.get("poller")
-            agentpoll_slot["poller"] = None
-            if poller is not None:
-                poller.stop()
+        if poller is None:
+            control_recheck_stop.set()
+            agentpoll = None
+            return True
+        try:
+            drained = _drain_and_stop_poller(poller, timeout)
+        except Exception:
+            with _AGENTPOLL_RESTART_LOCK:
+                agentpoll = _resume_poller_from_drain(
+                    poller, layout, logger, agentpoll_slot)
+            raise
+        if not drained:
+            logger.warning("agentpoll drain timed out (%.1fs); aborting exit/update",
+                           timeout)
+            with _AGENTPOLL_RESTART_LOCK:
+                agentpoll = _resume_poller_from_drain(
+                    poller, layout, logger, agentpoll_slot)
+            return False
+        control_recheck_stop.set()
+        with _AGENTPOLL_RESTART_LOCK:
+            if agentpoll_slot.get("poller") is poller:
+                agentpoll_slot["poller"] = None
         agentpoll = None
+        return True
+
+    def _request_shutdown():
+        if not _stop_agentpoll():
+            logger.warning("shutdown deferred: agentpoll still has active work")
+            return False
+        shutdown_event.set()
+        return True
 
     def _restart_for_panel():
         return _restart_agentpoll(layout, logger, agentpoll_slot)
@@ -643,15 +737,22 @@ def _run_agent(layout, logger, args) -> int:
             cleanup_finished.wait(40.0)
             return
         try:
+            try:
+                drained = _stop_agentpoll()
+            except Exception as exc:
+                logger.error("agentpoll stop failed: %s", exc)
+                drained = False
+            if not drained:
+                with cleanup_lock:
+                    cleanup_started = False
+                    approval_stop.clear()
+                    shutdown_event.clear()
+                return False
             if update_loop is not None:
                 try:
                     update_loop.stop()
                 except Exception as exc:
                     logger.error("update loop stop failed: %s", exc)
-            try:
-                _stop_agentpoll()
-            except Exception as exc:
-                logger.error("agentpoll stop failed: %s", exc)
             if remote is not None:
                 try:
                     remote.stop()
@@ -671,15 +772,22 @@ def _run_agent(layout, logger, args) -> int:
             if clean:
                 _write_clean_exit_marker(layout, logger)
             guard.release()
+            return True
         finally:
-            cleanup_finished.set()
+            if cleanup_started:
+                cleanup_finished.set()
 
     def _stop(*_):
         nonlocal clean_shutdown_requested
-        clean_shutdown_requested = True
         if cleanup_started:
             return
-        _cleanup_agent(clean=True)
+        if not _stop_agentpoll():
+            logger.warning("quit aborted: agentpoll still draining active tasks")
+            return
+        clean_shutdown_requested = True
+        if _cleanup_agent(clean=True) is False:
+            clean_shutdown_requested = False
+            return
         raise SystemExit(EXIT_OK)
 
     daemon = Daemon(layout, downlink=_default_downlink(layout, logger),
@@ -764,7 +872,7 @@ def _run_agent(layout, logger, args) -> int:
                 update_loop = UpdateLoop(
                     layout,
                     health_url=panel_url.rstrip("/") + "/healthz",
-                    shutdown=shutdown_event.set,
+                    shutdown=_request_shutdown,
                     logger=logger,
                 )
                 update_loop.start()
@@ -782,13 +890,18 @@ def _run_agent(layout, logger, args) -> int:
 
     normal_return = False
     try:
-        code = daemon.run_forever(
-            max_rounds=1 if args.once else None,
-            stop_event=shutdown_event if not args.once else None)
-        normal_return = True
-        return code
+        while True:
+            code = daemon.run_forever(
+                max_rounds=1 if args.once else None,
+                stop_event=shutdown_event if not args.once else None)
+            if args.once or _stop_agentpoll():
+                normal_return = True
+                return code
+            logger.warning("exit aborted: agentpoll not drained; resuming daemon")
+            shutdown_event.clear()
     finally:
-        _cleanup_agent(clean=normal_return or clean_shutdown_requested)
+        if normal_return or clean_shutdown_requested or shutdown_event.is_set():
+            _cleanup_agent(clean=normal_return or clean_shutdown_requested)
 
 
 if __name__ == "__main__":

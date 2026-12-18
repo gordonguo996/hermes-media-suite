@@ -411,38 +411,130 @@ def gate(record: dict, preview: dict, *, now=None) -> dict:
             "reason": "飞书已确认，且确认的就是当前清单"}
 
 
-def batch_usage_file(layout):
-    from pathlib import Path
-    base = getattr(layout, "state_dir", None) or getattr(layout, "root", None)
-    return Path(base) / "batch-usage.json"
+def _batch_usage_candidates(layout) -> list[Path]:
+    seen, paths = set(), []
+    for attr in ("state_dir", "root", "run", "data"):
+        base = getattr(layout, attr, None)
+        if base:
+            p = Path(base) / "batch-usage.json"
+            if p not in seen:
+                seen.add(p)
+                paths.append(p)
+    if not paths:
+        raise GateRed("无法定位批量审批计数目录（layout 缺少 run/data/root）")
+    return paths
+
+
+def batch_usage_file(layout) -> Path:
+    paths = _batch_usage_candidates(layout)
+    for p in paths:
+        if p.exists():
+            return p
+    return paths[0]
+
+
+class _FileLock:
+    def __init__(self, lock_path: Path):
+        self.lock_path = lock_path
+        self.fh = None
+
+    def __enter__(self):
+        import os
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = open(self.lock_path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            self.fh.seek(0)
+            if os.path.getsize(self.lock_path) == 0:
+                self.fh.write(b"0")
+                self.fh.flush()
+                self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        import os
+        if self.fh is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    self.fh.seek(0)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
+
+
+def _load_batch_usage(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise GateRed(f"读取批量审批计数文件失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise GateRed("批量审批计数文件格式损坏")
+    return data
+
+
+def _parse_used(raw) -> int:
+    if raw is None:
+        return 0
+    try:
+        used = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise GateRed(f"批量审批计数值无效：{raw!r}") from exc
+    if used < 0:
+        raise GateRed(f"批量审批计数值异常：{used}")
+    return used
+
+
+def _merge_all_batch_usage(paths: list[Path]) -> dict:
+    merged: dict[str, int] = {}
+    for p in paths:
+        data = _load_batch_usage(p)
+        for k, v in data.items():
+            val = _parse_used(v)
+            if val > merged.get(k, 0):
+                merged[k] = val
+    return merged
 
 
 def batch_used(layout, approval_id: str) -> int:
-    import json
-    path = batch_usage_file(layout)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return 0
-    try:
-        return int((data or {}).get(approval_id) or 0)
-    except (TypeError, ValueError):
-        return 0
+    paths = _batch_usage_candidates(layout)
+    lock_path = paths[0].with_suffix(paths[0].suffix + ".lock")
+    with _FileLock(lock_path):
+        merged = _merge_all_batch_usage(paths)
+        return merged.get(approval_id, 0)
 
 
-def bump_batch_usage(layout, approval_id: str, step: int = 1) -> int:
-    import json
-    path = batch_usage_file(layout)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
-        data = {}
-    data[approval_id] = batch_used(layout, approval_id) + step
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return data[approval_id]
+def bump_batch_usage(layout, approval_id: str, step: int = 1, *, cap: int | None = None) -> int:
+    paths = _batch_usage_candidates(layout)
+    target = batch_usage_file(layout)
+    lock_path = paths[0].with_suffix(paths[0].suffix + ".lock")
+    with _FileLock(lock_path):
+        data = _merge_all_batch_usage(paths)
+        current = data.get(approval_id, 0)
+        if cap is not None and current + int(step) > int(cap):
+            raise GateRed(f"本批授权已用完（{current}/{cap}），需要重新确认")
+        new_val = current + int(step)
+        if new_val < 0:
+            new_val = 0
+        data[approval_id] = new_val
+        try:
+            write_json(target, data)
+            for p in paths:
+                if p != target and p.exists():
+                    write_json(p, data)
+        except Exception as exc:
+            raise GateRed(f"写入批量审批计数文件失败：{exc}") from exc
+        return data[approval_id]
 
 
 def require_confirmed(record: dict, preview: dict, *, now=None) -> dict:

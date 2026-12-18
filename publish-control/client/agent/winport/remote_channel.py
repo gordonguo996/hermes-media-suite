@@ -147,7 +147,7 @@ def read_persisted_relay_port(layout):
 def _persist_relay_port(layout, port):
     """Atomically persist the chosen port before SSH is launched."""
     path = relay_port_path(layout)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_directory(path.parent)
     fd, temp = tempfile.mkstemp(prefix='.relay-port-', dir=str(path.parent))
     temp_path = Path(temp)
     try:
@@ -253,6 +253,178 @@ def display_relay_port(layout):
         return None
 
 
+def _current_windows_user_sid():
+    command = ['whoami', '/user', '/fo', 'csv', '/nh']
+    try:
+        result = subprocess.run(command, check=False, capture_output=True,
+                                timeout=10, **hidden(command))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if isinstance(result.returncode, int) and result.returncode != 0:
+        return None
+    stdout = result.stdout if isinstance(result.stdout, (bytes, bytearray)) else b''
+    match = re.search(rb'S-1-\d+(?:-\d+)+', stdout)
+    return match.group(0).decode('ascii') if match else None
+
+
+_SDDL_SID_ALIASES = {
+    'SY': 'S-1-5-18',
+    'BA': 'S-1-5-32-544',
+    'BU': 'S-1-5-32-545',
+    'WD': 'S-1-1-0',
+    'AU': 'S-1-5-11',
+    'IU': 'S-1-5-4',
+    'LS': 'S-1-5-19',
+    'NS': 'S-1-5-20',
+    'CO': 'S-1-3-0',
+}
+
+
+def _normalize_sddl_sid(trustee):
+    value = trustee.strip().upper()
+    return _SDDL_SID_ALIASES.get(value, value)
+
+
+def _save_acl_sddl(path):
+    fd, temp = tempfile.mkstemp(prefix='.acl-save-')
+    os.close(fd)
+    temp_path = Path(temp)
+    try:
+        command = ['icacls', str(path), '/save', str(temp_path), '/q']
+        try:
+            result = subprocess.run(command, check=False, capture_output=True,
+                                    timeout=15, **hidden(command))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if isinstance(result.returncode, int) and result.returncode != 0:
+            return None
+        try:
+            raw = temp_path.read_bytes()
+        except OSError:
+            return None
+    finally:
+        temp_path.unlink(missing_ok=True)
+    text = raw.decode('utf-16-le', 'replace') if b'\x00' in raw[:4] else raw.decode('utf-8', 'replace')
+    for line in text.splitlines():
+        sddl = line.strip().lstrip('\ufeff')
+        if sddl.startswith('D:'):
+            return sddl
+    return None
+
+
+def _parse_dacl_sddl(sddl):
+    rest = sddl[2:]
+    sacl_pos = rest.find('S:')
+    if sacl_pos != -1:
+        rest = rest[:sacl_pos]
+    first_paren = rest.find('(')
+    dacl_flags = rest[:first_paren] if first_paren != -1 else rest
+    aces = []
+    for ace_body in re.findall(r'\(([^()]*)\)', rest):
+        parts = ace_body.split(';')
+        if len(parts) != 6:
+            raise PermissionError(f'malformed SDDL ACE: ({ace_body})')
+        aces.append((parts[0].upper(), parts[1].upper(), parts[2].upper(),
+                     _normalize_sddl_sid(parts[5])))
+    return 'P' in dacl_flags.upper(), aces
+
+
+def _verify_sddl_acl(path, sddl, user_sid, allowed_sids):
+    protected, aces = _parse_dacl_sddl(sddl)
+    if not protected:
+        raise PermissionError(f'ACL inheritance still enabled on {path}')
+    if not aces:
+        raise PermissionError(f'ACL verification returned no ACEs on {path}')
+    is_dir = Path(path).is_dir()
+    full_control = set()
+    for ace_type, ace_flags, rights, sid in aces:
+        flag_tokens = {ace_flags[i:i + 2] for i in range(0, len(ace_flags), 2)}
+        if 'ID' in flag_tokens:
+            raise PermissionError(f'inherited ACE remains on {path}: {sid}')
+        if ace_type != 'A':
+            raise PermissionError(f'non-allow ACE ({ace_type}) for {sid} on {path}')
+        if sid not in allowed_sids:
+            raise PermissionError(f'unexpected principal {sid} allowed on {path}')
+        if 'IO' in flag_tokens:
+            continue
+        if is_dir and not {'OI', 'CI'}.issubset(flag_tokens):
+            continue
+        if rights in ('FA', 'GA') or rights.endswith('1F01FF'):
+            full_control.add(sid)
+    for required in (user_sid.upper(), 'S-1-5-18'):
+        if required not in full_control:
+            raise PermissionError(f'missing full-control ACE for {required} on {path}')
+    return True
+
+
+def _verify_private_directory_acl(path, allowed_sids, user_sid=None):
+    allowed_sids = {s.upper() for s in allowed_sids}
+    if user_sid is None:
+        candidates = allowed_sids - {'S-1-5-18', 'S-1-5-32-544'}
+        user_sid = next(iter(candidates), None)
+    sddl = _save_acl_sddl(path)
+    if sddl is not None:
+        if not user_sid:
+            raise OSError(f'missing current user SID for ACL verification on {path}')
+        return _verify_sddl_acl(path, sddl, user_sid, allowed_sids)
+    command = [
+        powershell(), '-NoProfile', '-NonInteractive', '-Command',
+        '$acl = Get-Acl -LiteralPath $env:WINPORT_ACL_PATH; '
+        'if ($acl.AreAccessRulesProtected) { "PROTECTED" } else { "INHERITED" }; '
+        'foreach ($r in $acl.Access) { '
+        'try { $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } '
+        'catch { $sid = [string]$r.IdentityReference }; '
+        '"ACE|$($r.AccessControlType)|$($r.IsInherited)|$sid|$($r.FileSystemRights)|$($r.InheritanceFlags)|$($r.PropagationFlags)" }',
+    ]
+    env = os.environ.copy()
+    env['WINPORT_ACL_PATH'] = str(path)
+    try:
+        result = subprocess.run(command, check=False, capture_output=True,
+                                timeout=15, env=env, **hidden(command))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f'ACL verification failed on {path}') from exc
+    if not isinstance(result.returncode, int) or result.returncode != 0:
+        raise OSError(f'ACL verification failed on {path} (exit {result.returncode})')
+    stdout = result.stdout.decode('utf-8', 'replace') if isinstance(result.stdout, (bytes, bytearray)) else ''
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines or lines[0] != 'PROTECTED':
+        raise PermissionError(f'ACL inheritance still enabled on {path}')
+    if not user_sid:
+        raise OSError(f'missing current user SID for ACL verification on {path}')
+    aces = []
+    for line in lines[1:]:
+        if not line.startswith('ACE|'):
+            raise PermissionError(f'unexpected ACL verification output on {path}')
+        aces.append(line.split('|'))
+    if not aces:
+        raise PermissionError(f'ACL verification returned no ACEs on {path}')
+    is_dir = Path(path).is_dir()
+    full_control = set()
+    for parts in aces:
+        if len(parts) != 7 or not parts[4].strip():
+            raise PermissionError(f'malformed ACE entry on {path}')
+        _, access_type, is_inherited, sid, rights, inh_flags, prop_flags = parts
+        sid_upper = _normalize_sddl_sid(sid)
+        if is_inherited.lower() == 'true':
+            raise PermissionError(f'inherited ACE remains on {path}: {sid}')
+        if access_type.lower() != 'allow':
+            raise PermissionError(f'non-allow ACE ({access_type}) for {sid} on {path}')
+        if sid_upper not in allowed_sids:
+            raise PermissionError(f'unexpected principal {sid} allowed on {path}')
+        if 'inheritonly' in prop_flags.replace(' ', '').lower():
+            continue
+        if is_dir:
+            inh_norm = inh_flags.replace(' ', '').lower()
+            if 'objectinherit' not in inh_norm or 'containerinherit' not in inh_norm:
+                continue
+        if 'fullcontrol' in rights.replace(' ', '').lower() or '2032127' in rights:
+            full_control.add(sid_upper)
+    for required in (user_sid.upper(), 'S-1-5-18'):
+        if required not in full_control:
+            raise PermissionError(f'missing full-control ACE for {required} on {path}')
+    return True
+
+
 def private_directory(path):
     """Protect an application-owned directory BEFORE creating any secret."""
     path = Path(path)
@@ -264,15 +436,90 @@ def private_directory(path):
         return
     # 360 blocks powershell.exe on some customer machines, so the ACL is applied
     # with icacls (built into Windows) instead of a PowerShell script.
-    user = os.environ.get("USERNAME") or getpass.getuser()
-    for grant in ("%s:(OI)(CI)F" % user, "SYSTEM:(OI)(CI)F",
-                  "Administrators:(OI)(CI)F"):
+    user = (os.environ.get('USERNAME') or '').strip()
+    if not user:
         try:
-            command = ["icacls", str(path), "/inheritance:r", "/grant:r", grant]
-            subprocess.run(command, check=False, capture_output=True, timeout=15,
-                           **hidden(command))
-        except (OSError, subprocess.SubprocessError):
-            pass
+            user = getpass.getuser().strip()
+        except Exception:
+            user = ''
+    domain = (os.environ.get('USERDOMAIN') or '').strip()
+    account = f'{domain}\\{user}' if user and domain and '\\' not in user and '@' not in user else user
+
+    tried = set()
+    last_error = None
+
+    def _apply_acl(principal):
+        nonlocal last_error
+        if not principal or principal in tried:
+            return False
+        tried.add(principal)
+        command = [
+            'icacls', str(path), '/inheritance:r',
+            '/grant:r', f'{principal}:(OI)(CI)F',
+            '/grant:r', '*S-1-5-18:(OI)(CI)F',
+            '/grant:r', '*S-1-5-32-544:(OI)(CI)F',
+        ]
+        try:
+            result = subprocess.run(command, check=False, capture_output=True,
+                                    timeout=15, **hidden(command))
+        except FileNotFoundError as exc:
+            if sys.platform != 'win32':
+                path.chmod(0o700)
+                return True
+            last_error = OSError('icacls not available')
+            raise last_error from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_error = exc
+            return False
+        if not isinstance(result.returncode, int) or result.returncode == 0:
+            return True
+        last_error = OSError(f'icacls failed for {path} (exit {result.returncode})')
+        return False
+
+    sid = _current_windows_user_sid()
+    allowed_sids = {'S-1-5-18', 'S-1-5-32-544'}
+    if sid:
+        allowed_sids.add(sid.upper())
+    existing_sddl = _save_acl_sddl(path)
+    if existing_sddl and sid:
+        _, existing_aces = _parse_dacl_sddl(existing_sddl)
+        extra = [f'*{ace_sid}' for _, ace_flags, _, ace_sid in existing_aces
+                 if 'ID' not in ace_flags and ace_sid not in allowed_sids
+                 and ace_sid.startswith('S-1-')]
+        if extra:
+            rm_cmd = ['icacls', str(path)]
+            for item in dict.fromkeys(extra):
+                rm_cmd.extend(['/remove', item])
+            try:
+                subprocess.run(rm_cmd, check=False, capture_output=True,
+                               timeout=15, **hidden(rm_cmd))
+            except (OSError, subprocess.SubprocessError):
+                pass
+    applied = False
+    if sid and _apply_acl(f'*{sid}'):
+        applied = True
+    elif _apply_acl(account):
+        applied = True
+    elif _apply_acl(user):
+        applied = True
+    if not applied:
+        raise last_error or OSError(f'could not determine current user for icacls on {path}')
+    if not sid and sys.platform != 'win32':
+        return
+    if not sid:
+        saved_sddl = _save_acl_sddl(path)
+        if saved_sddl:
+            _, saved_aces = _parse_dacl_sddl(saved_sddl)
+            inferred = [ace_sid for ace_type, ace_flags, _, ace_sid in saved_aces
+                        if ace_type == 'A' and 'ID' not in ace_flags
+                        and ace_sid not in {'S-1-5-18', 'S-1-5-32-544'}
+                        and ace_sid.startswith('S-1-')]
+            if len(set(inferred)) == 1:
+                sid = inferred[0]
+                allowed_sids.add(sid.upper())
+    if not sid:
+        raise OSError(f'could not determine current Windows user SID for {path}')
+    _verify_private_directory_acl(path, allowed_sids, user_sid=sid)
 
 
 def allowed_path(value, roots):
@@ -403,34 +650,49 @@ class ControlService:
 
 
     @staticmethod
+    def _write_private_token(path, token):
+        if path.is_symlink() or (path.exists() and getattr(path.stat(), 'st_file_attributes', 0) & 1024):
+            raise PermissionError('token file must not be a link')
+        fd, temp = tempfile.mkstemp(prefix='.token-', dir=str(path.parent))
+        temp_path = Path(temp)
+        try:
+            if os.name != 'nt':
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(token)
+            os.replace(temp_path, path)
+        except BaseException:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
     def _stable_token(layout):
         """Reuse a persisted token so a restart does not lock out support."""
         path = layout.data / 'remote-channel' / 'token'
+        private_directory(path.parent)
+        if path.is_symlink() or (path.exists() and getattr(path.stat(), 'st_file_attributes', 0) & 1024):
+            raise PermissionError('token file must not be a link')
         try:
             token = path.read_text(encoding='utf-8').strip()
             if 20 <= len(token) <= 128:
                 return token
-        except Exception:
+        except FileNotFoundError:
             pass
-        try:
-            legacy = json.loads((layout.data / 'remote-channel' / 'session.json').read_text(encoding='utf-8'))
-            token = legacy.get('token')
-            if isinstance(token, str) and 20 <= len(token) <= 128:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                    stream.write(token)
-                return token
-        except Exception:
+        except UnicodeDecodeError:
             pass
+        legacy_path = layout.data / 'remote-channel' / 'session.json'
+        if not legacy_path.is_symlink():
+            try:
+                legacy = json.loads(legacy_path.read_text(encoding='utf-8'))
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+                legacy = None
+            if isinstance(legacy, dict):
+                token = legacy.get('token')
+                if isinstance(token, str) and 20 <= len(token) <= 128:
+                    ControlService._write_private_token(path, token)
+                    return token
         token = secrets.token_urlsafe(32)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                stream.write(token)
-        except Exception:
-            pass
+        ControlService._write_private_token(path, token)
         return token
     def dispatch(self, operation, body):
         with self.lifecycle:

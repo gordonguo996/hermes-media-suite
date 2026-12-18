@@ -144,20 +144,23 @@ def material_roots(layout):
     return roots
 
 
-def _schedule_gaps(layout):
+def _load_settings(layout):
     paths = [Path(layout.data) / "config" / "settings.json",
              Path(layout.data) / "settings.json"]
     paths += [Path(p) for p in glob.glob(
         os.path.join(str(layout.data), "customers", "*", "config", "settings.json"))]
-    settings = {}
     for sp in paths:
         try:
             doc = json.loads(sp.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         if isinstance(doc, dict):
-            settings = doc
-            break
+            return doc
+    return {}
+
+
+def _schedule_gaps(layout):
+    settings = _load_settings(layout)
     g = settings.get("schedule") if isinstance(settings.get("schedule"), dict) else {}
 
     def _int(v, d):
@@ -282,8 +285,7 @@ def plan_make(layout, args):
     except (OSError, ValueError, AttributeError):
         account_name = ""
     default_title = str(args.get("default_title") or DEFAULT_TITLE)
-    now = _dt.datetime.now(CN_TZ)
-    items = []
+    prepared = []
     for i, f in enumerate(vids):
         use_topics = item_topics[i]
         use_topics = list(topics if use_topics is None else (use_topics or []))
@@ -297,8 +299,50 @@ def plan_make(layout, args):
                  "file_path": f, "file_name": os.path.basename(f), "sha256": h,
                  "covers": {"vertical": None, "horizontal": None}}
         ch = material_fingerprint(piece, account_id=acct)
-        sched = (now + _dt.timedelta(seconds=-10)).replace(microsecond=0).isoformat()
         plan_id = "bot-" + batch_id + ("-%03d" % (i + 1) if batch else "")
+        prepared.append({"index": i, "file": f, "title": title, "topics": use_topics,
+                         "sha256": h, "piece": piece, "content_hash": ch, "plan_id": plan_id})
+    from .schedule import pick_slots
+    settings = _load_settings(layout)
+    now = _dt.datetime.now(CN_TZ).replace(microsecond=0)
+    slot_items = [{"index": it["index"], "id": it["plan_id"], "file_name": os.path.basename(it["file"])}
+                  for it in prepared]
+    picked = pick_slots(slot_items, now, settings=settings)
+    if isinstance(picked, dict):
+        raw_slots = picked.get("slots") or []
+        unplaced = picked.get("unplaced") or []
+    else:
+        raw_slots = list(picked or [])
+        unplaced = []
+    sched_map = {}
+    id_to_index = {it["plan_id"]: it["index"] for it in prepared}
+    for pos, s in enumerate(raw_slots):
+        if isinstance(s, dict):
+            idx = s.get("index")
+            if idx is None:
+                idx = id_to_index.get(s.get("item_id"), pos)
+            val = (s.get("scheduled_at") or s.get("schedule_at")
+                   or s.get("at") or s.get("slot"))
+        else:
+            idx, val = pos, s
+        if val is not None:
+            sched_map[idx] = val if isinstance(val, str) else val.replace(microsecond=0).isoformat()
+    if unplaced or len(sched_map) < len(prepared):
+        overflow_n = len(unplaced) or (len(prepared) - len(sched_map))
+        err_msg = "schedule overflow: %d of %d items could not be placed in window" % (overflow_n, len(prepared))
+        return {"ok": False, "err": err_msg, "error": err_msg,
+                "overflow": True, "placed": len(sched_map), "total": len(prepared),
+                "unplaced": [u if isinstance(u, (str, int, dict)) else str(u) for u in unplaced]}
+    items = []
+    for i, prep in enumerate(prepared):
+        f = prep["file"]
+        title = prep["title"]
+        use_topics = prep["topics"]
+        h = prep["sha256"]
+        piece = prep["piece"]
+        ch = prep["content_hash"]
+        plan_id = prep["plan_id"]
+        sched = sched_map[i]
         plan = {"plan_id": plan_id, "env_id": env_id, "channel_id": acct,
                 "account_id": acct, "platform": "douyin", "schedule_at": sched,
                 "account_name": account_name, "publish_mode": publish_mode,
@@ -312,8 +356,9 @@ def plan_make(layout, args):
             d.mkdir(parents=True, exist_ok=True)
             p, preview, preview_md = d / "plan.json", str(d / "preview.json"), str(d / "preview.md")
         else:
-            (base / "run").mkdir(parents=True, exist_ok=True)
-            p, preview, preview_md = base / "run" / "plan_bot.json", "", ""
+            d = base / "run" / "plans" / plan_id
+            d.mkdir(parents=True, exist_ok=True)
+            p, preview, preview_md = d / "plan.json", "", ""
         _atomic_json(p, plan)
         items.append({"index": i + 1, "plan": str(p), "plan_id": plan_id, "title": title,
                       "file": f, "name": os.path.basename(f), "at": sched,
@@ -450,18 +495,86 @@ def plan_reschedule(layout, args, *, runner=subprocess.run):
             "stderr": tail["stderr"], "stdout_tail": (rp.stdout or "")[-1000:]}
 
 
+from .subprocess_text import text_mode_options
+
+
 def ledger_unblock(layout, args=None):
-    """Remove RESERVED rows (what the bot's auto-unblock removed), with backup."""
+    """Remove RESERVED rows only; never UNKNOWN / SUBMIT_INTENT / submitted rows."""
     from .stage2_ledger import RESERVED, Stage2Ledger
 
     path = Path(layout.stage2_ledger)
     if not path.exists():
-        return {"ok": True, "path": str(path), "removed": {}, "backup": None}
+        return {"ok": True, "path": str(path), "removed": {},
+                "skipped_protected": {}, "backup": None}
     ledger = Stage2Ledger(str(path))
     with ledger.locked():
         entries = ledger.data.get("entries") or {}
-        removed = {k: (e or {}).get("state") for k, e in entries.items()
-                   if (e or {}).get("state") == RESERVED}
+        def _pid_dead(e):
+            pid = e.get("pid") or e.get("owner_pid")
+            if pid is None and isinstance(e.get("owner"), dict):
+                pid = e["owner"].get("pid")
+            if pid is None:
+                m = re.search(r"(?:^|\b|pid[:=])(\d{2,10})(?:\b|$)", str(e.get("owner") or ""), re.I)
+                pid = m.group(1) if m else None
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                return False
+            if pid <= 0:
+                return False
+            if os.name == "nt":
+                try:
+                    proc = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                        capture_output=True, **text_mode_options(), timeout=5,
+                    )
+                    if proc.returncode != 0:
+                        return False
+                    return f'"{pid}"' not in (proc.stdout or "")
+                except (OSError, subprocess.SubprocessError):
+                    return False
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+            except OSError:
+                return False
+
+        def _age_seconds(e, now_ts):
+            for fld in ("updated_at", "reserved_at", "created_at"):
+                val = e.get(fld)
+                if not val:
+                    continue
+                if isinstance(val, (int, float)):
+                    return now_ts - float(val)
+                try:
+                    dt = _dt.datetime.fromisoformat(str(val).strip().replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=CN_TZ)
+                    return now_ts - dt.timestamp()
+                except ValueError:
+                    continue
+            return None
+
+        try:
+            min_age = max(60, int((args or {}).get("min_age_seconds", 1800)))
+        except (TypeError, ValueError):
+            min_age = 1800
+        now_ts = _dt.datetime.now(_dt.timezone.utc).timestamp()
+        removed, skipped = {}, {}
+        for k, raw in entries.items():
+            e = raw or {}
+            state = str(e.get("state") or "").upper()
+            if state == RESERVED:
+                age = _age_seconds(e, now_ts)
+                has_intent = bool(e.get("submit_intent_at") or e.get("submit_intent"))
+                if not has_intent and age is not None and age >= min_age and _pid_dead(e):
+                    removed[k] = e.get("state")
+                else:
+                    skipped[k] = e.get("state")
+            elif state in {"UNKNOWN", "SUBMIT_INTENT"}:
+                skipped[k] = e.get("state")
         backup = None
         if removed:
             backup = ledger.backup("bot auto unblock")
@@ -469,8 +582,8 @@ def ledger_unblock(layout, args=None):
                 entries.pop(key, None)
             ledger.save()
     return {"ok": True, "path": str(path), "removed": removed,
+            "skipped_protected": skipped,
             "backup": str(backup) if backup else None}
-
 
 # ------------------------------------------------------------------ exports
 _EXPORT_DIRS = {"douyin": "douyin", "xingtu": "xingtu"}

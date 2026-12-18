@@ -32,9 +32,10 @@ class FileLock:
     the OS when the process dies, so a crashed instance never wedges the lock.
     """
 
-    def __init__(self, path, *, poll: float = 0.0):
+    def __init__(self, path, *, poll: float = 0.0, timeout: float = 0.0):
         self.path = Path(path)
         self.poll = poll
+        self.timeout = timeout
         self._fh = None
         self._locked = False
 
@@ -69,7 +70,9 @@ class FileLock:
             pass
 
     # -- public ----------------------------------------------------------
-    def acquire(self, timeout: float = 0.0) -> bool:
+    def acquire(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            timeout = self.timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("a+b")
         # Ensure the file has at least one byte so Windows byte-range locking

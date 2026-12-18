@@ -38,6 +38,101 @@ def _envs(layout):
     return _registry(layout)[0]
 
 
+class _NoopEnvLock:
+    def release(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def resolve_env_id(layout, env_id=None, port=None, cdp_url=None):
+    if env_id:
+        return str(env_id)
+    if port is None and cdp_url:
+        from urllib.parse import urlparse
+        try:
+            parsed = urlparse(str(cdp_url))
+            if parsed.port is not None:
+                port = parsed.port
+        except Exception:
+            pass
+    if port is not None:
+        try:
+            p_int = int(port)
+        except (TypeError, ValueError):
+            p_int = None
+        if p_int is not None and layout is not None:
+            envs = ()
+            try:
+                envs = _envs(layout)
+            except Exception:
+                envs = ()
+            if not envs:
+                env_file = getattr(layout, "environments_file", None)
+                if env_file is None and getattr(layout, "config", None) is not None:
+                    env_file = Path(layout.config) / "environments.json"
+                if env_file is not None and Path(env_file).exists():
+                    try:
+                        raw = read_json(Path(env_file), default={})
+                        envs = raw.get("environments", ()) if isinstance(raw, dict) else (raw if isinstance(raw, list) else ())
+                    except Exception:
+                        envs = ()
+            for e in (envs or ()):
+                ep = e.get("debug_port") if isinstance(e, dict) else getattr(e, "debug_port", None)
+                eid = e.get("env_id") if isinstance(e, dict) else getattr(e, "env_id", None)
+                try:
+                    if eid and ep is not None and int(ep) == p_int:
+                        return str(eid)
+                except (TypeError, ValueError):
+                    continue
+            if getattr(layout, "config", None) is not None and not envs:
+                for legacy_name in ("browser_envs.json", "env_registry.json"):
+                    lp = Path(layout.config) / legacy_name
+                    if lp.exists():
+                        try:
+                            lraw = read_json(lp, default={})
+                            lenvs = lraw.get("environments", ()) if isinstance(lraw, dict) else (lraw if isinstance(lraw, list) else ())
+                        except Exception:
+                            lenvs = ()
+                        for le in (lenvs or ()):
+                            if isinstance(le, dict) and le.get("env_id") and le.get("debug_port") is not None:
+                                try:
+                                    if int(le.get("debug_port")) == p_int:
+                                        return str(le["env_id"])
+                                except (TypeError, ValueError):
+                                    continue
+        return f"cdp:{port}"
+    if layout is not None:
+        try:
+            enabled = [e for e in (_envs(layout) or ())
+                       if (e.get("enabled", True) if isinstance(e, dict) else getattr(e, "enabled", True))]
+            if len(enabled) == 1:
+                eid = enabled[0].get("env_id") if isinstance(enabled[0], dict) else getattr(enabled[0], "env_id", None)
+                if eid:
+                    return str(eid)
+        except Exception:
+            pass
+    return str(cdp_url) if cdp_url else ""
+
+
+def acquire_env_lock(layout, env_id=None, *, port=None, cdp_url=None):
+    from .lock import FileLock
+    from .hashing import sha256_bytes
+    run_dir = getattr(layout, "run", None)
+    if run_dir is None:
+        return _NoopEnvLock()
+    resolved = resolve_env_id(layout, env_id=env_id, port=port, cdp_url=cdp_url)
+    if not resolved:
+        return _NoopEnvLock()
+    lock_name = sha256_bytes(str(resolved).encode())[:24]
+    lock = FileLock(run_dir / "publish-locks" / (lock_name + ".lock"))
+    return lock if lock.acquire() else None
+
+
 def _select_channels(channels, args):
     channel_id = getattr(args, "channel", None)
     platform = getattr(args, "platform", None)
@@ -228,12 +323,15 @@ def cmd_collect_all(args):
                 envs = [e for e in _envs(layout)
                         if "douyin" in (_field(e, "platforms") or [])
                         and _field(e, "enabled", True)]
-                ports = [_field(e, "debug_port") for e in envs if _field(e, "debug_port")] or [None]
+                targets = [(_field(e, "env_id"), _field(e, "debug_port")) for e in envs if _field(e, "debug_port")] or [(None, None)]
                 douyin_runs = []
                 last_error = None
-                for port in ports:
+                for eid, port in targets:
                     try:
-                        result = collect_via_cdp(layout, day=args.day, port=port)
+                        try:
+                            result = collect_via_cdp(layout, day=args.day, port=port, env_id=eid)
+                        except TypeError:
+                            result = collect_via_cdp(layout, day=args.day, port=port)
                         douyin_runs.append({
                             "port": port,
                             "rows": result["normalized"]["row_count"],
@@ -256,8 +354,12 @@ def cmd_collect_all(args):
                     x_port = _field(xe, "debug_port") if xe is not None else None
                     suffix = ("_" + str(eid)) if eid else ""
                     try:
-                        res = collect_xingtu(layout, port=x_port, day=args.day,
-                                             suffix=suffix)
+                        try:
+                            res = collect_xingtu(layout, port=x_port, day=args.day,
+                                                 suffix=suffix, env_id=eid)
+                        except TypeError:
+                            res = collect_xingtu(layout, port=x_port, day=args.day,
+                                                 suffix=suffix)
                         x_runs.append({
                             "env_id": eid,
                             "port": x_port,
@@ -403,9 +505,8 @@ def _execute_publish(layout, plan, args, ledger, *, env, channel, **kwargs):
     hold_store = PublishHoldStore(layout.run / "publish_holds.json")
     if hold_store.get(channel.channel_id):
         raise WinPortError("\u901a\u9053\u5df2\u51bb\u7ed3\uff0c\u987b\u663e\u5f0f\u4eba\u5de5\u89e3\u9664", exit_code=EXIT_GATE_RED)
-    lock_name = sha256_bytes(str(env.env_id).encode())[:24]
-    lock = FileLock(layout.run / "publish-locks" / (lock_name + ".lock"))
-    if not lock.acquire():
+    lock = acquire_env_lock(layout, env.env_id)
+    if lock is None:
         raise WinPortError("\u8be5\u73af\u5883\u5df2\u6709\u53d1\u5e03\u4efb\u52a1\u6267\u884c\u4e2d", exit_code=EXIT_GATE_RED)
     driver = None
     mode = str(kwargs.get("mode") or "fill")
@@ -444,20 +545,54 @@ def _execute_publish(layout, plan, args, ledger, *, env, channel, **kwargs):
         # run_publish and the channel is not frozen.
         raise
     except BaseException as exc:
-        # Deterministic idempotency refusals happen before any page
-        # action; freezing the channel for them blocks unrelated
-        # materials until a manual unfreeze.
-        if b"refusing to republish" in str(exc).lower().encode():
-            raise
-        if driver is not None and getattr(driver, "_pre_submit_failed", False):
+        # Pre-submit gate/validation/page refusals happen before any
+        # submit attempt; freezing the channel as PUBLISH_UNKNOWN blocks
+        # unrelated materials until a manual unfreeze.
+        account_hold = bool(driver is not None
+                            and getattr(driver, "account_hold_required", False))
+        submit_attempted = bool(driver is not None
+                                and not getattr(driver, "_pre_submit_failed", False)
+                                and getattr(driver, "submit_attempted", False))
+        if not account_hold and not submit_attempted:
             raise
         try:
             if not hold_store.get(channel.channel_id):
-                hold_store.persist_failure(
-                    channel.channel_id, PUBLISH_UNKNOWN,
-                    {"reason": str(exc), "step": "publish_unknown",
-                     "source": "cli_execute_publish"},
-                    reason=str(exc))
+                if account_hold:
+                    from . import publish_guard
+                    hold_code = next(
+                        (c for c in (
+                            getattr(driver, "account_hold_kind", None),
+                            getattr(driver, "account_hold_code", None),
+                            getattr(driver, "hold_code", None),
+                            getattr(driver, "freeze_code", None),
+                            getattr(exc, "hold_code", None),
+                            getattr(exc, "freeze_code", None),
+                            getattr(publish_guard, "ACCOUNT_HOLD", None),
+                            getattr(publish_guard, "ACCOUNT_RISK_HOLD", None),
+                            getattr(publish_guard, "ACCOUNT_SAFETY_HOLD", None),
+                            getattr(publish_guard, "ACCOUNT_RISK", None),
+                        ) if isinstance(c, str) and c.strip()),
+                        "ACCOUNT_HOLD",
+                    )
+                    hold_reason = next(
+                        (r for r in (
+                            getattr(driver, "account_hold_reason", None),
+                            getattr(driver, "hold_reason", None),
+                            getattr(driver, "freeze_reason", None),
+                        ) if isinstance(r, str) and r.strip()),
+                        str(exc),
+                    )
+                    hold_store.persist_failure(
+                        channel.channel_id, hold_code,
+                        {"reason": hold_reason, "step": "account_hold",
+                         "source": "cli_execute_publish"},
+                        reason=hold_reason)
+                else:
+                    hold_store.persist_failure(
+                        channel.channel_id, PUBLISH_UNKNOWN,
+                        {"reason": str(exc), "step": "publish_unknown",
+                         "source": "cli_execute_publish"},
+                        reason=str(exc))
         except Exception:
             pass
         if driver is not None:
@@ -649,8 +784,11 @@ def cmd_publish(args):
 
     from .feishu_approval import gate as approval_gate
     from .feishu_approval import load_record, refresh
+    from .lock import FileLock
+    from .hashing import sha256_bytes
     approval_id = getattr(args, "approval_id", None)
     approval_record = None
+    batch_slot_reserved = False
     if approval_id:
         approval_record = load_record(layout, approval_id)
         if approval_record:
@@ -679,6 +817,68 @@ def cmd_publish(args):
         print(json.dumps(result, ensure_ascii=False, indent=2))
         raise WinPortError(check["reason"], exit_code=EXIT_GATE_RED)
 
+    def _freeze_batch_approval(reason_msg):
+        freeze_path = layout.run / "approval-holds" / (sha256_bytes(str(approval_id).encode())[:24] + ".json")
+        try:
+            write_json(freeze_path, {"approval_id": approval_id, "frozen": True, "reason": reason_msg, "ts": time.time()})
+        except Exception:
+            pass
+        try:
+            from .publish_guard import PublishHoldStore, PUBLISH_UNKNOWN
+            hold_store = PublishHoldStore(layout.run / "publish_holds.json")
+            if not hold_store.get(channel.channel_id):
+                hold_store.persist_failure(
+                    channel.channel_id, PUBLISH_UNKNOWN,
+                    {"reason": reason_msg, "step": "batch_usage_freeze", "approval_id": approval_id},
+                    reason=reason_msg)
+        except Exception:
+            pass
+
+    def _reserve_batch_slot():
+        nonlocal batch_slot_reserved
+        if batch_slot_reserved or not approval_id or str((approval_record or {}).get("scope") or "") != "batch":
+            return
+        if not getattr(args, "allow_submit", False):
+            return
+        aid_hash = sha256_bytes(str(approval_id).encode())[:24]
+        freeze_path = layout.run / "approval-holds" / (aid_hash + ".json")
+        if freeze_path.exists():
+            raise WinPortError(f"\u6279\u6b21\u5ba1\u6279\u5df2\u51bb\u7ed3\uff0c\u7981\u6b62\u7ee7\u7eed\u53d1\u5e03\uff1a{approval_id}", exit_code=EXIT_GATE_RED)
+        lock = FileLock(layout.run / "approval-locks" / (aid_hash + ".lock"))
+        if not lock.acquire():
+            raise WinPortError("\u6279\u6b21\u5ba1\u6279\u989d\u5ea6\u9501\u83b7\u53d6\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5", exit_code=EXIT_GATE_RED)
+        try:
+            if freeze_path.exists():
+                raise WinPortError(f"\u6279\u6b21\u5ba1\u6279\u5df2\u51bb\u7ed3\uff0c\u7981\u6b62\u7ee7\u7eed\u53d1\u5e03\uff1a{approval_id}", exit_code=EXIT_GATE_RED)
+            from .feishu_approval import batch_used as _batch_used, bump_batch_usage as _bump_batch
+            res_file = layout.run / "approval-reservations" / (aid_hash + ".json")
+            res_data = read_json(res_file, default={}) or {}
+            reserved_count = int(res_data.get("reserved", 0) or 0)
+            used_count = int(_batch_used(layout, approval_id) or 0)
+            effective_used = max(used_count, reserved_count)
+            stored["batch_used"] = effective_used
+            rec = refresh(layout, load_record(layout, approval_id), load_settings(layout.settings_file))
+            verdict_now = approval_gate(rec, stored)
+            if not verdict_now["ok"]:
+                raise WinPortError("\u98de\u4e66\u53d1\u5e03\u786e\u8ba4\u672a\u901a\u8fc7\uff1a" + verdict_now["reason"], exit_code=EXIT_GATE_RED)
+            new_reserved = effective_used + 1
+            write_json(res_file, {
+                "approval_id": approval_id,
+                "reserved": new_reserved,
+                "plan_id": plan.get("plan_id"),
+                "updated_at": time.time(),
+            })
+            try:
+                bumped = _bump_batch(layout, approval_id)
+                stored["batch_used"] = bumped
+                result["batch_used"] = bumped
+            except Exception as exc:
+                _freeze_batch_approval(f"bump_batch_usage failed: {type(exc).__name__}: {exc}")
+                raise WinPortError(f"\u6279\u6b21\u989d\u5ea6\u6263\u51cf\u5931\u8d25\uff0c\u5df2\u51bb\u7ed3\u8be5\u5ba1\u6279\uff1a{exc}", exit_code=EXIT_GATE_RED)
+            batch_slot_reserved = True
+        finally:
+            lock.release()
+
     def final_check():
         current_gate = _licence_gate(layout, license_path=getattr(args, "license", None), plan=plan)
         current = check_confirmation(stored, plan, envs=_envs(layout), channels=_channels(layout),
@@ -686,9 +886,21 @@ def cmd_publish(args):
             license_info=current_gate, publishing=True)
         if not current["ok"]:
             raise WinPortError(current["reason"], exit_code=EXIT_GATE_RED)
+        _reserve_batch_slot()
     def approval_refresh():
         record = load_record(layout, approval_id)
-        return refresh(layout, record, load_settings(layout.settings_file))
+        rec = refresh(layout, record, load_settings(layout.settings_file))
+        if str((rec or {}).get("scope") or "") == "batch" and not batch_slot_reserved:
+            aid_hash = sha256_bytes(str(approval_id).encode())[:24]
+            if (layout.run / "approval-holds" / (aid_hash + ".json")).exists():
+                return {**(rec or {}), "status": "rejected", "reason": "batch approval frozen"}
+            from .feishu_approval import batch_used as _batch_used
+            res_file = layout.run / "approval-reservations" / (aid_hash + ".json")
+            res_data = read_json(res_file, default={}) or {}
+            stored["batch_used"] = max(int(_batch_used(layout, approval_id) or 0), int(res_data.get("reserved", 0) or 0))
+        elif batch_slot_reserved and str((rec or {}).get("scope") or "") == "batch":
+            stored["batch_used"] = max(0, int(result.get("batch_used", 1)) - 1)
+        return rec
     publish_result = _execute_publish(layout, plan, args, ledger,
         env=env, channel=channel, mode=MODE_APPROVED,
         receipt=receipt, verify_key=pubkey,
@@ -700,9 +912,15 @@ def cmd_publish(args):
         final_check=final_check)
     result.update(publish_result)
     result["published"] = bool(publish_result.get("published"))
-    if result["published"] and str((approval_record or {}).get("scope") or "") == "batch":
-        from .feishu_approval import bump_batch_usage as _bump_batch
-        result["batch_used"] = _bump_batch(layout, approval_id)
+    if result["published"] and str((approval_record or {}).get("scope") or "") == "batch" and not batch_slot_reserved:
+        try:
+            from .feishu_approval import bump_batch_usage as _bump_batch
+            result["batch_used"] = _bump_batch(layout, approval_id)
+        except Exception as exc:
+            err_str = f"{type(exc).__name__}: {exc}"
+            result["batch_usage_error"] = err_str
+            result["approval_frozen"] = True
+            _freeze_batch_approval(f"post-publish bump_batch_usage failed: {err_str}")
     result["auto_submit"] = bool(getattr(args, "allow_submit", False))
     if result["published"]:
         result["published_at"] = (result.get("published_at")

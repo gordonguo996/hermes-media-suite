@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
-import json
-import os
 import time
 from pathlib import Path
+
+from .jsonio import read_json, write_json
+from .lock import FileLock
 
 FILENAME = "account_names.json"
 
@@ -22,7 +23,7 @@ def _path(layout) -> Path:
 def load(layout) -> dict:
     """{env_id: {"nickname": str, "updated": int}}；读不出来就当空。"""
     try:
-        data = json.loads(_path(layout).read_text(encoding="utf-8"))
+        data = read_json(_path(layout), {})
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
@@ -34,21 +35,22 @@ def record(layout, env_id, nickname) -> bool:
     nickname = str(nickname or "").strip()[:24]
     if not env_id or not nickname:
         return False
-    data = load(layout)
-    entry = data.get(env_id)
-    entry = dict(entry) if isinstance(entry, dict) else {}
-    if entry.get("nickname") == nickname:
-        return False
-    entry["nickname"] = nickname
-    entry["updated"] = int(time.time())
-    data[env_id] = entry
     path = _path(layout)
+    lock = FileLock(path.with_suffix(".lock"))
+    if not lock.acquire(timeout=5.0):
+        return False
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(FILENAME + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        os.replace(tmp, path)
+        data = load(layout)
+        entry = data.get(env_id)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        if entry.get("nickname") == nickname:
+            return False
+        entry["nickname"] = nickname
+        entry["updated"] = int(time.time())
+        data[env_id] = entry
+        write_json(path, data, indent=1)
     except Exception:
         return False
+    finally:
+        lock.release()
     return True

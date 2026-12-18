@@ -626,6 +626,13 @@ def _trial_path(layout):
     return root / "trial.json"
 
 
+def _trial_lock(layout):
+    from .lock import FileLock
+    path = _trial_path(layout)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(path.parent / "trial.lock")
+
+
 def _trial_user():
     """Stable user identity for the portable (non-Windows test) fallback."""
     if os.name == "nt":
@@ -647,18 +654,25 @@ def _dpapi_protect(raw: bytes) -> bytes:
         _fields_ = [("cbData", wintypes.DWORD),
                     ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
 
-    source = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
-    in_blob = DATA_BLOB(len(raw), source)
-    out_blob = DATA_BLOB()
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    crypt32.CryptProtectData.argtypes = [
-        ctypes.POINTER(DATA_BLOB), ctypes.c_wchar_p,
-        ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
-        wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
-    crypt32.CryptProtectData.restype = wintypes.BOOL
-    if not crypt32.CryptProtectData(
+    try:
+        source = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+        in_blob = DATA_BLOB(len(raw), source)
+        out_blob = DATA_BLOB()
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.c_wchar_p,
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+    except Exception as exc:
+        raise OSError("DPAPI protect init failed: %s" % exc) from exc
+    try:
+        ok = crypt32.CryptProtectData(
             ctypes.byref(in_blob), "manju-trial-record-v2", None, None, None,
-            0, ctypes.byref(out_blob)):
+            0, ctypes.byref(out_blob))
+    except Exception as exc:
+        raise OSError("CryptProtectData call failed: %s" % exc) from exc
+    if not ok:
         raise OSError(ctypes.get_last_error(),
                       "CryptProtectData failed")
     try:
@@ -679,18 +693,25 @@ def _dpapi_unprotect(raw: bytes) -> bytes:
         _fields_ = [("cbData", wintypes.DWORD),
                     ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
 
-    source = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
-    in_blob = DATA_BLOB(len(raw), source)
-    out_blob = DATA_BLOB()
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    crypt32.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(DATA_BLOB), ctypes.POINTER(ctypes.c_wchar_p),
-        ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
-        wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
-    crypt32.CryptUnprotectData.restype = wintypes.BOOL
-    if not crypt32.CryptUnprotectData(
+    try:
+        source = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+        in_blob = DATA_BLOB(len(raw), source)
+        out_blob = DATA_BLOB()
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB), ctypes.POINTER(ctypes.c_wchar_p),
+            ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    except Exception as exc:
+        raise OSError("DPAPI unprotect init failed: %s" % exc) from exc
+    try:
+        ok = crypt32.CryptUnprotectData(
             ctypes.byref(in_blob), None, None, None, None, 0,
-            ctypes.byref(out_blob)):
+            ctypes.byref(out_blob))
+    except Exception as exc:
+        raise OSError("CryptUnprotectData call failed: %s" % exc) from exc
+    if not ok:
         raise OSError(ctypes.get_last_error(),
                       "CryptUnprotectData failed")
     try:
@@ -891,13 +912,22 @@ def _write_trial_registry(record):
 
 
 def _write_trial_file(layout, record):
+    import tempfile
     path = _trial_path(layout)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(
-        json.dumps(_trial_container(record), ensure_ascii=False),
-        encoding="utf-8")
-    os.replace(temporary, path)
+    text = json.dumps(_trial_container(record), ensure_ascii=False)
+    fd, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def _write_trial_record(layout, record):
@@ -1020,7 +1050,6 @@ def _read_trial_record(layout, machine_id, now):
 def initialize_trial(layout, now=None, *, allow_create=True,
                      fingerprint_info=None):
     """Create the install-time trial once; never restart it after loss."""
-    from pathlib import Path
     from .fingerprint import fingerprint
 
     now = _utc(now)
@@ -1029,9 +1058,19 @@ def initialize_trial(layout, now=None, *, allow_create=True,
     if not machine_id or fp.get("weak"):
         return {"created": False,
                 "reason": "machine fingerprint is weak; trial not issued"}
+    try:
+        with _trial_lock(layout):
+            return _initialize_trial_locked(layout, now, allow_create, fp,
+                                            machine_id)
+    except Exception as exc:
+        return {"created": False, "reason": "trial lock failed: %s" % exc}
+
+
+def _initialize_trial_locked(layout, now, allow_create, fp, machine_id):
+    from pathlib import Path
     if Path(layout.license_file).exists():
         try:
-            mark_trial_license_seen(layout, now=now, fingerprint_info=fp)
+            _mark_trial_license_seen_locked(layout, now, machine_id)
         except OSError as exc:
             return {"created": False,
                     "reason": "formal licence present, but trial tombstone "
@@ -1068,8 +1107,23 @@ def mark_trial_license_seen(layout, now=None, *, fingerprint_info=None):
     machine_id = str(fp.get("machine_id") or "")
     if not machine_id or fp.get("weak"):
         raise OSError("cannot bind trial tombstone: machine fingerprint is weak")
+    try:
+        with _trial_lock(layout):
+            return _mark_trial_license_seen_locked(layout, now, machine_id)
+    except OSError:
+        raise
+    except Exception as exc:
+        raise OSError("trial lock failed: %s" % exc) from exc
+
+
+def _mark_trial_license_seen_locked(layout, now, machine_id):
     state = _collect_trial_records(layout, machine_id, now)
     record = state.get("record")
+    if (state.get("tombstone") and not state.get("corrupt")
+            and not state.get("conflict") and record is not None
+            and record.get("license_seen") is True
+            and _trial_path(layout).exists()):
+        return True
     issued = (record or {}).get("issued") or now.isoformat()
     tombstone = _trial_record(machine_id, issued, True)
     _write_trial_record(layout, tombstone)

@@ -37,6 +37,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,6 +48,7 @@ from .customer_paths import (
     default_data_root,
     normalize_customer_id,
 )
+from .lock import FileLock
 from .secure_io import assert_no_reparse_chain, is_within
 from .subprocess_text import hidden_window_options
 from .version import VERSION
@@ -57,6 +59,7 @@ DEFAULT_POLL_INTERVAL = 20.0
 DEFAULT_MAX_BACKOFF = 300.0
 DEFAULT_COMMAND_TIMEOUT = 300.0
 STATE_VERSION = 1
+PROCESS_BOOT_UUID = uuid.uuid4().hex
 
 #: The command kinds the control plane / poller are allowed to execute.
 #: ``schedule`` is intentionally absent: this build does not ship bot_ops.py,
@@ -112,6 +115,14 @@ class AuthError(AgentPollError):
 
 class ControlPlaneError(AgentPollError):
     """The control plane was unreachable or returned an invalid response."""
+
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ResultRejectedError(ControlPlaneError):
+    """The control plane permanently rejected a posted result (e.g. 4xx)."""
 
 
 class UnsupportedCommand(AgentPollError):
@@ -459,8 +470,16 @@ def post_result(config, command, result):
             code, response = _http_json(config, "POST", "/api/agent/result", body, timeout=20)
     except ControlPlaneError:
         raise
+    if code in (408, 429) or code >= 500:
+        raise ControlPlaneError(
+            response.get("error") or f"result post failed ({code})",
+            status_code=code,
+        )
     if code >= 400:
-        raise ControlPlaneError(response.get("error") or f"result post failed ({code})")
+        raise ResultRejectedError(
+            response.get("error") or f"result rejected ({code})",
+            status_code=code,
+        )
     return response
 
 
@@ -788,11 +807,42 @@ def execute_command(config, command, runner=None):
 class CommandState:
     """Atomic JSON state keyed by command_id (one file per customer)."""
 
-    def __init__(self, path, lock=None):
+    MAX_POSTED_ENTRIES = 500
+    POSTED_TTL_SECONDS = 7 * 86400
+
+    def __init__(self, path, lock=None, file_lock=None, lock_timeout=10.0):
         self.path = Path(path)
         # One lock per state FILE, not per instance: two channel workers hold
         # their own CommandState objects but must serialise on the same file.
-        self._lock = lock or threading.RLock()
+        self._thread_lock = lock or threading.RLock()
+        self._file_lock = file_lock or FileLock(
+            self.path.with_suffix(self.path.suffix + ".lock"),
+            timeout=lock_timeout,
+        )
+
+    class _StateGuard:
+        def __init__(self, tlock, flock):
+            self._tlock = tlock
+            self._flock = flock
+
+        def __enter__(self):
+            self._tlock.acquire()
+            try:
+                self._flock.__enter__()
+            except BaseException:
+                self._tlock.release()
+                raise
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                return self._flock.__exit__(exc_type, exc, tb)
+            finally:
+                self._tlock.release()
+
+    @property
+    def _lock(self):
+        return self._StateGuard(self._thread_lock, self._file_lock)
 
     def _read(self):
         try:
@@ -803,11 +853,154 @@ class CommandState:
             pass
         return {"version": STATE_VERSION, "commands": {}}
 
+    def _prune(self, commands):
+        if not isinstance(commands, dict):
+            return
+        cutoff = time.time() - self.POSTED_TTL_SECONDS
+        terminal = []
+        for cid, entry in list(commands.items()):
+            if not isinstance(entry, dict):
+                commands.pop(cid, None)
+                continue
+            if not (entry.get("posted") or entry.get("quarantined")):
+                continue
+            ts = float(
+                entry.get("posted_at")
+                or entry.get("quarantined_at")
+                or entry.get("updated")
+                or 0
+            )
+            if ts and ts < cutoff:
+                commands.pop(cid, None)
+            else:
+                terminal.append((ts, cid))
+        if len(terminal) > self.MAX_POSTED_ENTRIES:
+            terminal.sort(key=lambda item: item[0])
+            for _, cid in terminal[:len(terminal) - self.MAX_POSTED_ENTRIES]:
+                commands.pop(cid, None)
+
     def _write(self, data):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        if isinstance(data, dict) and isinstance(data.get("commands"), dict):
+            self._prune(data["commands"])
+        _write_json_atomic(self.path, data)
+
+    @property
+    def _unsaved_dir(self) -> Path:
+        return self.path.parent / "agentpoll-unsaved"
+
+    @staticmethod
+    def _safe_cid(command_id) -> str:
+        cid = str(command_id)
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:80] or "cmd"
+        if safe != cid:
+            import hashlib
+            safe = f"{safe[:64]}-{hashlib.sha256(cid.encode('utf-8', 'replace')).hexdigest()[:12]}"
+        return safe
+
+    def stage_unsaved(self, command_id, kind, result):
+        cid = str(command_id)
+        record = {
+            "command_id": cid,
+            "kind": kind,
+            "result": result,
+            "at": time.time(),
+        }
+        _stage_mem_unsaved(self.path, cid, record)
+        try:
+            _write_json_atomic(
+                self._unsaved_dir / f"{self._safe_cid(cid)}.json",
+                record,
+            )
+        except OSError as exc:
+            LOG.warning("could not persist unsaved result %s: %s", cid, exc)
+
+    def _collect_unsaved(self):
+        items = _snapshot_mem_unsaved(self.path)
+        files = {}
+        unsaved_dir = self._unsaved_dir
+        try:
+            paths = list(unsaved_dir.glob("*.json")) if unsaved_dir.exists() else []
+        except OSError:
+            paths = []
+        for fp in paths:
+            try:
+                rec = json.loads(fp.read_text(encoding="utf-8") or "{}")
+            except (OSError, ValueError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            cid = str(rec.get("command_id") or "").strip()
+            if not cid or not isinstance(rec.get("result"), dict):
+                continue
+            files[cid] = fp
+            prev = items.get(cid)
+            if prev is None or float(rec.get("at") or 0) >= float(prev.get("at") or 0):
+                items[cid] = rec
+        return items, files
+
+    def _clear_unsaved(self, cid, file_path=None):
+        _pop_mem_unsaved(self.path, cid)
+        target = file_path or (self._unsaved_dir / f"{self._safe_cid(cid)}.json")
+        try:
+            Path(target).unlink()
+        except OSError:
+            pass
+
+    def _absorb_unsaved_locked(self, data):
+        items, files = self._collect_unsaved()
+        if not items:
+            return False
+        commands = data.setdefault("commands", {})
+        dirty = False
+        absorbed = []
+        for cid, rec in items.items():
+            res = rec.get("result")
+            if not isinstance(res, dict):
+                continue
+            entry = commands.get(cid)
+            if isinstance(entry, dict) and (entry.get("posted") or entry.get("quarantined")):
+                self._clear_unsaved(cid, files.get(cid))
+                continue
+            entry = dict(entry) if isinstance(entry, dict) else {}
+            if rec.get("kind") and not entry.get("kind"):
+                entry["kind"] = rec["kind"]
+            entry.update(
+                {
+                    "status": res.get("status") or ("done" if res.get("ok") else "failed"),
+                    "result": res,
+                    "updated": float(rec.get("at") or time.time()),
+                    "posted": bool(entry.get("posted", False)),
+                }
+            )
+            commands[cid] = entry
+            dirty = True
+            absorbed.append((cid, files.get(cid)))
+        if dirty:
+            self._write(data)
+        for cid, fp in absorbed:
+            self._clear_unsaved(cid, fp)
+        return dirty
+
+    def absorb_unsaved(self):
+        items, _ = self._collect_unsaved()
+        if not items:
+            return []
+        try:
+            with self._lock:
+                data = self._read()
+                self._absorb_unsaved_locked(data)
+            return []
+        except (RuntimeError, OSError) as exc:
+            LOG.warning("could not absorb unsaved results into state: %s", exc)
+            fallback = []
+            for cid, rec in items.items():
+                res = rec.get("result")
+                if isinstance(res, dict):
+                    fallback.append((cid, {"kind": rec.get("kind"), "result": res}))
+            return fallback
+
+    def clear_unsaved(self, command_id):
+        self._clear_unsaved(str(command_id))
 
     def get(self, command_id):
         with self._lock:
@@ -819,46 +1012,207 @@ class CommandState:
             data["commands"][str(command_id)] = {
                 "status": "running",
                 "kind": kind,
+                "pid": os.getpid(),
+                "instance_id": PROCESS_BOOT_UUID,
                 "updated": time.time(),
                 "posted": False,
             }
             self._write(data)
 
     def mark_result(self, command_id, result):
+        last_exc = None
+        for attempt in range(3):
+            try:
+                with self._lock:
+                    data = self._read()
+                    entry = data["commands"].get(str(command_id), {})
+                    entry.update(
+                        {
+                            "status": result.get("status") or ("done" if result.get("ok") else "failed"),
+                            "result": result,
+                            "updated": time.time(),
+                            "posted": False,
+                        }
+                    )
+                    data["commands"][str(command_id)] = entry
+                    self._write(data)
+                return
+            except (RuntimeError, OSError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.2 * (attempt + 1))
+        raise last_exc
+
+    def claim_or_inspect(self, command_id, kind, *, is_safe_replay=False):
+        cid = str(command_id)
         with self._lock:
             data = self._read()
-            entry = data["commands"].get(str(command_id), {})
-            entry.update(
-                {
-                    "status": result.get("status") or ("done" if result.get("ok") else "failed"),
-                    "result": result,
-                    "updated": time.time(),
-                    "posted": False,
-                }
-            )
-            data["commands"][str(command_id)] = entry
+            try:
+                self._absorb_unsaved_locked(data)
+            except OSError as exc:
+                LOG.warning("could not write absorbed unsaved state: %s", exc)
+            prior = data["commands"].get(cid)
+            if isinstance(prior, dict):
+                if prior.get("status") in ("done", "failed", "cancelled"):
+                    result = dict(prior.get("result") or {})
+                    result["replayed"] = True
+                    result["command_id"] = cid
+                    return "replay", result
+                if prior.get("status") == "running":
+                    same_boot = prior.get("instance_id") == PROCESS_BOOT_UUID
+                    owner_alive = same_boot or _pid_alive(prior.get("pid"))
+                    if owner_alive:
+                        return "running", {
+                            "ok": False,
+                            "status": "running",
+                            "error": "command already running",
+                            "kind": kind,
+                            "command_id": cid,
+                            "replayed": True,
+                        }
+                    if not is_safe_replay:
+                        result = {
+                            "ok": False,
+                            "status": "failed",
+                            "error": "interrupted_by_agent_restart",
+                            "needs_reconcile": True,
+                            "kind": kind,
+                            "command_id": cid,
+                            "client_version": VERSION,
+                            "capabilities": list(CLIENT_CAPABILITIES),
+                        }
+                        prior.update({
+                            "status": "failed",
+                            "result": result,
+                            "updated": time.time(),
+                            "posted": False,
+                        })
+                        data["commands"][cid] = prior
+                        self._write(data)
+                        return "interrupted", result
+            data["commands"][cid] = {
+                "status": "running",
+                "kind": kind,
+                "pid": os.getpid(),
+                "instance_id": PROCESS_BOOT_UUID,
+                "updated": time.time(),
+                "posted": False,
+            }
             self._write(data)
+            return "claimed", None
 
     def mark_posted(self, command_id):
+        cid = str(command_id)
         with self._lock:
             data = self._read()
-            entry = data["commands"].get(str(command_id))
+            self._absorb_unsaved_locked(data)
+            entry = data["commands"].get(cid)
             if entry is not None:
                 entry["posted"] = True
                 entry["posted_at"] = time.time()
                 self._write(data)
+        self._clear_unsaved(cid)
+
+    def mark_quarantined(self, command_id, reason):
+        cid = str(command_id)
+        with self._lock:
+            data = self._read()
+            self._absorb_unsaved_locked(data)
+            entry = data["commands"].get(cid)
+            if entry is None:
+                return None
+            now = time.time()
+            snapshot = dict(entry)
+            snapshot["quarantined"] = True
+            snapshot["quarantined_at"] = now
+            snapshot["quarantine_reason"] = str(reason or "")
+            dead_dir = self.path.parent / "agentpoll-quarantine"
+            try:
+                dead_dir.mkdir(parents=True, exist_ok=True)
+                safe_cid = re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:80] or "cmd"
+                _write_json_atomic(
+                    dead_dir / f"{int(now * 1000)}-{safe_cid}.json",
+                    {"command_id": cid, **snapshot},
+                )
+            except OSError as exc:
+                LOG.warning("could not persist quarantined command %s: %s", cid, exc)
+                return None
+            entry.update(snapshot)
+            self._write(data)
+            return snapshot
 
     def pending(self):
         with self._lock:
             return [
                 (cid, entry)
                 for cid, entry in self._read()["commands"].items()
-                if entry.get("result") and not entry.get("posted")
+                if isinstance(entry, dict)
+                and entry.get("result")
+                and not entry.get("posted")
+                and not entry.get("quarantined")
             ]
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if pid_int == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        WAIT_OBJECT_0 = 0x00000000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) means the process exists.
+            return ctypes.get_last_error() == 5 or kernel32.GetLastError() == 5
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 _STATE_LOCKS: dict[str, threading.RLock] = {}
 _STATE_LOCKS_GUARD = threading.Lock()
+_UNSAVED_RESULTS: dict[str, dict[str, dict]] = {}
+_UNSAVED_GUARD = threading.Lock()
+
+
+def _stage_mem_unsaved(state_path: Path, cid: str, record: dict) -> None:
+    key = str(state_path)
+    with _UNSAVED_GUARD:
+        _UNSAVED_RESULTS.setdefault(key, {})[cid] = dict(record)
+
+
+def _snapshot_mem_unsaved(state_path: Path) -> dict[str, dict]:
+    key = str(state_path)
+    with _UNSAVED_GUARD:
+        bucket = _UNSAVED_RESULTS.get(key)
+        return {k: dict(v) for k, v in bucket.items()} if bucket else {}
+
+
+def _pop_mem_unsaved(state_path: Path, cid: str) -> None:
+    key = str(state_path)
+    with _UNSAVED_GUARD:
+        bucket = _UNSAVED_RESULTS.get(key)
+        if bucket is not None:
+            bucket.pop(cid, None)
 
 
 def _state_for(config) -> CommandState:
@@ -875,10 +1229,17 @@ def _state_for(config) -> CommandState:
 def _write_json_atomic(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def write_status(config, **fields):
@@ -919,26 +1280,18 @@ def process_command(config, command, runner=None):
             "kind": normalize_kind(command.get("kind")),
         }
     kind = normalize_kind(command.get("kind"))
+    payload = command.get("payload") if isinstance(command.get("payload"), dict) else {}
+    op = str(payload.get("op") or payload.get("action") or "").strip().lower()
+    is_safe_replay = (
+        kind in ("status", "materials", "collect", "report")
+        or (kind == "publish" and op in ("prepare", "create", "materials"))
+    )
     state = _state_for(config)
-
-    prior = state.get(command_id)
-    if prior and prior.get("status") in ("done", "failed", "cancelled"):
-        result = dict(prior.get("result") or {})
-        result["replayed"] = True
-        result["command_id"] = command_id
-        return result
-    if prior and prior.get("status") == "running":
-        # Another process/thread claimed it. Never execute twice.
-        return {
-            "ok": False,
-            "status": "running",
-            "error": "command already running",
-            "kind": kind,
-            "command_id": command_id,
-            "replayed": True,
-        }
-
-    state.mark_running(command_id, kind)
+    disposition, early_result = state.claim_or_inspect(
+        command_id, kind, is_safe_replay=is_safe_replay
+    )
+    if disposition != "claimed":
+        return early_result
     try:
         if kind not in ALLOWED_KINDS:
             raise UnsupportedCommand(kind)
@@ -964,7 +1317,14 @@ def process_command(config, command, runner=None):
     result.setdefault("kind", kind)
     result.setdefault("client_version", VERSION)
     result.setdefault("capabilities", list(CLIENT_CAPABILITIES))
-    state.mark_result(command_id, result)
+    try:
+        state.mark_result(command_id, result)
+    except (RuntimeError, OSError) as exc:
+        LOG.error(
+            "mark_result failed for %s; staging unsaved result: %s",
+            command_id, exc,
+        )
+        state.stage_unsaved(command_id, kind, result)
     return result
 
 
@@ -986,7 +1346,13 @@ class AgentPoller:
         self.sleep = sleep or time.sleep
         self._custom_sleep = sleep is not None
         self.thread = None
+        self._workers: list[threading.Thread] = []
+        self._draining = False
+        self._inflight_polls = 0
+        self._active_count = 0
+        self._idle_cond = threading.Condition()
         self._status_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._status_data = {
             "state": "starting",
             "consecutive_failures": 0,
@@ -996,17 +1362,121 @@ class AgentPoller:
             "capabilities": list(CLIENT_CAPABILITIES),
         }
 
-    def stop(self):
-        self._status(state="stopping")
+    def is_busy(self) -> bool:
+        with self._idle_cond:
+            return self._active_count > 0 or self._inflight_polls > 0
+
+    def _try_enter_poll(self) -> bool:
+        with self._idle_cond:
+            if self._draining or self.stop_event.is_set():
+                return False
+            self._inflight_polls += 1
+            return True
+
+    def _finish_poll(self, has_command: bool):
+        with self._idle_cond:
+            self._inflight_polls = max(0, self._inflight_polls - 1)
+            if has_command:
+                self._active_count += 1
+            elif self._inflight_polls == 0 and self._active_count == 0:
+                self._idle_cond.notify_all()
+
+    def _enter_executing(self):
+        with self._idle_cond:
+            self._active_count += 1
+
+    def _exit_executing(self):
+        with self._idle_cond:
+            self._active_count = max(0, self._active_count - 1)
+            if self._inflight_polls == 0 and self._active_count == 0:
+                self._idle_cond.notify_all()
+
+    def wait_idle(self, timeout=None) -> bool:
+        with self._idle_cond:
+            return self._idle_cond.wait_for(
+                lambda: self._inflight_polls == 0 and self._active_count == 0,
+                timeout=timeout)
+
+    def begin_drain(self, wait=False, timeout=30.0) -> bool:
+        with self._idle_cond:
+            self._draining = True
+            busy = self._active_count > 0 or self._inflight_polls > 0
+        if not busy:
+            self._status(state="draining")
+        else:
+            self._status()
+        if not wait:
+            return not busy
+        return self.wait_idle(timeout=timeout)
+
+    def cancel_drain(self) -> None:
+        with self._idle_cond:
+            self._draining = False
+            self._idle_cond.notify_all()
+            busy = self._active_count > 0 or self._inflight_polls > 0
+        if not self.stop_event.is_set():
+            if not busy:
+                self._status(state="polling")
+            else:
+                self._status()
+        else:
+            self._status()
+
+    resume_from_drain = cancel_drain
+
+    def stop(self, wait=True, timeout=30.0) -> bool:
+        with self._idle_cond:
+            self._draining = True
+            busy = self._active_count > 0 or self._inflight_polls > 0
         self.stop_event.set()
+        if not busy:
+            self._status(state="stopping")
+        else:
+            self._status()
+        if not wait:
+            with self._idle_cond:
+                idle = self._inflight_polls == 0 and self._active_count == 0
+            threads = [self.thread] + list(self._workers)
+            alive = any(
+                t is not None and t.is_alive() and t is not threading.current_thread()
+                for t in threads
+            )
+            return idle and not alive
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        rem = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        idle = self.wait_idle(timeout=rem)
+        threads = [self.thread] + list(self._workers)
+        for t in threads:
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                rem = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                t.join(timeout=rem)
+        with self._idle_cond:
+            idle = self._inflight_polls == 0 and self._active_count == 0
+        alive = any(
+            t is not None and t.is_alive() and t is not threading.current_thread()
+            for t in threads
+        )
+        return bool(idle and not alive)
 
     def status(self):
         with self._status_lock:
             return dict(self._status_data)
 
     def _status(self, **fields):
+        with self._idle_cond:
+            active_count = self._active_count
+            draining = self._draining
+            inflight_polls = self._inflight_polls
+        busy = active_count > 0 or inflight_polls > 0
         with self._status_lock:
+            requested_state = fields.get("state")
+            if busy and requested_state in ("polling", "idle", "stopping"):
+                fields = dict(fields)
+                fields["state"] = "executing"
             self._status_data.update(fields)
+            self._status_data["active_count"] = active_count
+            self._status_data["draining"] = draining
+            self._status_data["busy"] = busy
             self._status_data["updated"] = time.time()
             data = dict(self._status_data)
         data.update({
@@ -1083,55 +1553,137 @@ class AgentPoller:
         if not self.stop_event.is_set():
             self._report_control_status("connected")
 
-    def _flush_pending(self):
-        state = _state_for(self.config)
-        for command_id, entry in state.pending():
-            command = {
-                "command_id": command_id,
-                "kind": entry.get("kind"),
-            }
+    def _deliver_result(self, state, command, result):
+        command_id = command.get("command_id") or command.get("id")
+        with self._flush_lock:
             try:
-                post_result(self.config, command, entry.get("result") or {})
-                state.mark_posted(command_id)
-            except ControlPlaneError as exc:
-                self.log.warning("pending result %s not posted yet: %s", command_id, exc)
-                return
+                existing = state.get(command_id)
+            except (RuntimeError, OSError):
+                existing = None
+            if isinstance(existing, dict):
+                if existing.get("posted"):
+                    state.clear_unsaved(command_id)
+                    return True
+                if existing.get("quarantined"):
+                    state.clear_unsaved(command_id)
+                    return False
+            try:
+                post_result(self.config, command, result)
+                try:
+                    state.mark_posted(command_id)
+                except (RuntimeError, OSError) as exc:
+                    self.log.warning("mark_posted failed for %s: %s", command_id, exc)
+                else:
+                    state.clear_unsaved(command_id)
+                return True
+            except ResultRejectedError as exc:
+                self.log.error(
+                    "result %s permanently rejected by control plane; quarantining: %s",
+                    command_id, exc,
+                )
+                try:
+                    state.mark_quarantined(command_id, exc)
+                except (RuntimeError, OSError) as qexc:
+                    self.log.warning("mark_quarantined failed for %s: %s", command_id, qexc)
+                else:
+                    state.clear_unsaved(command_id)
+                self._note_error("result_rejected", exc)
+                return False
+
+    def _flush_pending(self):
+        if not self._flush_lock.acquire(blocking=False):
+            return
+        try:
+            state = _state_for(self.config)
+            unabsorbed = state.absorb_unsaved()
+            try:
+                pending_items = list(state.pending())
+            except (RuntimeError, OSError) as exc:
+                self.log.warning("could not read pending state: %s", exc)
+                pending_items = []
+            seen = {cid for cid, _ in pending_items}
+            for cid, entry in unabsorbed:
+                if cid not in seen:
+                    pending_items.append((cid, entry))
+            for command_id, entry in pending_items:
+                command = {
+                    "command_id": command_id,
+                    "kind": entry.get("kind"),
+                }
+                try:
+                    post_result(self.config, command, entry.get("result") or {})
+                    try:
+                        state.mark_posted(command_id)
+                    except (RuntimeError, OSError) as exc:
+                        self.log.warning("mark_posted failed for %s: %s", command_id, exc)
+                    else:
+                        state.clear_unsaved(command_id)
+                except ResultRejectedError as exc:
+                    self.log.error(
+                        "pending result %s permanently rejected; quarantining: %s",
+                        command_id, exc,
+                    )
+                    try:
+                        state.mark_quarantined(command_id, exc)
+                    except (RuntimeError, OSError) as qexc:
+                        self.log.warning("mark_quarantined failed for %s: %s", command_id, qexc)
+                    else:
+                        state.clear_unsaved(command_id)
+                    self._note_error("result_rejected", exc)
+                except AuthError as exc:
+                    self.log.warning("pending result %s auth error: %s", command_id, exc)
+                    return
+                except ControlPlaneError as exc:
+                    self.log.warning("pending result %s not posted yet: %s", command_id, exc)
+                    return
+        finally:
+            self._flush_lock.release()
 
     def run_once(self):
         """One poll/execute/post cycle. Returns the command result or None."""
         self._flush_pending()
+        if not self._try_enter_poll():
+            return None
         try:
             command = poll_once(self.config)
-        except Exception as exc:  # noqa: BLE001 - record before re-raising
-            self._note_error("poll_error", exc)
+        except BaseException as exc:
+            self._finish_poll(False)
+            if isinstance(exc, Exception):
+                self._note_error("poll_error", exc)
             raise
+        has_command = bool(command)
+        self._finish_poll(has_command)
         self._note_poll_success()
-        if not command:
+        if not has_command:
             self._status(state="idle", last_poll_at=time.time(),
                          last_error=None, consecutive_failures=0)
             return None
-        command_id = command.get("command_id") or command.get("id")
-        kind = normalize_kind(command.get("kind"))
-        self.log.info("command %s received: %s", command_id, kind)
-        self._status(state="executing", last_poll_at=time.time(),
-                     last_command_id=command_id,
-                     last_command_kind=kind,
-                     last_error=None, consecutive_failures=0)
-        result = process_command(self.config, command, runner=self.runner)
-        if result.get("status") == "running" and result.get("replayed"):
-            # Another worker owns this command; never overwrite its running
-            # state with a synthetic failure.
-            return result
-        state = _state_for(self.config)
         try:
-            post_result(self.config, command, result)
-            state.mark_posted(command_id)
-            self._status(state="idle", last_result_at=time.time(),
-                         last_result_status=result.get("status"))
-        except ControlPlaneError as exc:
-            self.log.warning("result %s kept for retry: %s", command_id, exc)
-            self._note_error("result_post_error", exc)
-        return result
+            command_id = command.get("command_id") or command.get("id")
+            kind = normalize_kind(command.get("kind"))
+            self.log.info("command %s received: %s", command_id, kind)
+            self._status(state="executing", last_poll_at=time.time(),
+                         last_command_id=command_id,
+                         last_command_kind=kind,
+                         last_error=None, consecutive_failures=0)
+            result = process_command(self.config, command, runner=self.runner)
+            if result.get("status") == "running" and result.get("replayed"):
+                # Another worker owns this command; never overwrite its running
+                # state with a synthetic failure.
+                return result
+            state = _state_for(self.config)
+            posted_ok = False
+            try:
+                posted_ok = self._deliver_result(state, command, result)
+            except (AuthError, ControlPlaneError) as exc:
+                self.log.warning("result %s kept for retry: %s", command_id, exc)
+                self._note_error("result_post_error", exc)
+            if posted_ok:
+                self._status(state="idle", last_result_at=time.time(),
+                             last_result_status=result.get("status"))
+            return result
+        finally:
+            self._exit_executing()
 
     def _worker_channels(self):
         """Enabled Douyin channels on this machine; one worker each."""
@@ -1179,12 +1731,16 @@ class AgentPoller:
                 daemon=True)
             thread.start()
             workers.append(thread)
+        self._workers = workers
         try:
             while not self.stop_event.is_set():
                 if not any(thread.is_alive() for thread in workers):
                     self.log.error("all channel workers exited; stopping")
                     break
                 self._wait(2.0)
+            for thread in workers:
+                if thread.is_alive():
+                    thread.join()
         finally:
             self._status(state="stopped", stopped_at=time.time())
 
@@ -1194,9 +1750,18 @@ class AgentPoller:
         while not self.stop_event.is_set():
             try:
                 self._flush_pending()
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("flush pending failed (%s): %s", channel, exc)
+            if not self._try_enter_poll():
+                if self.stop_event.is_set():
+                    break
+                self._wait(min(1.0, self.config.poll_interval))
+                continue
+            try:
                 command = poll_once(self.config, channel=channel,
                                     include_unaddressed=is_default)
             except AuthError as exc:
+                self._finish_poll(False)
                 self.log.error("authentication failed (%s): %s", channel, exc)
                 self._note_error("auth_error", exc)
                 self._wait(delay)
@@ -1204,6 +1769,7 @@ class AgentPoller:
                                      self.config.max_backoff)
                 continue
             except Exception as exc:  # noqa: BLE001
+                self._finish_poll(False)
                 self.log.warning("poll failed (%s): %s; retry in %.0fs",
                                  channel, exc, delay)
                 self._note_error("poll_error", exc)
@@ -1211,33 +1777,38 @@ class AgentPoller:
                 delay = next_backoff(delay, self.config.poll_interval,
                                      self.config.max_backoff)
                 continue
+            except BaseException:
+                self._finish_poll(False)
+                raise
+            has_command = bool(command)
+            self._finish_poll(has_command)
             self._note_poll_success()
             delay = max(1.0, self.config.poll_interval)
-            self._status(state="polling", channel=channel,
-                         last_poll_at=time.time(), last_error=None,
-                         consecutive_failures=0)
-            if not command:
+            if not has_command:
+                self._status(state="polling", channel=channel,
+                             last_poll_at=time.time(), last_error=None,
+                             consecutive_failures=0)
                 self._wait(self.config.poll_interval)
                 continue
-            command_id = command.get("command_id") or command.get("id")
-            kind = normalize_kind(command.get("kind"))
-            self.log.info("command %s received on %s: %s",
-                          command_id, channel, kind)
-            self._status(state="executing", channel=channel,
-                         last_command_id=command_id, last_command_kind=kind)
+            posted_ok = False
             try:
+                command_id = command.get("command_id") or command.get("id")
+                kind = normalize_kind(command.get("kind"))
+                self.log.info("command %s received on %s: %s",
+                              command_id, channel, kind)
+                self._status(state="executing", channel=channel,
+                             last_poll_at=time.time(), last_error=None,
+                             consecutive_failures=0,
+                             last_command_id=command_id, last_command_kind=kind)
                 result = process_command(self.config, command,
                                          runner=self.runner)
                 if result.get("status") == "running" and result.get("replayed"):
                     continue
                 state = _state_for(self.config)
+                posted_ok = False
                 try:
-                    post_result(self.config, command, result)
-                    state.mark_posted(command_id)
-                    self._status(state="polling", channel=channel,
-                                 last_result_at=time.time(),
-                                 last_result_status=result.get("status"))
-                except ControlPlaneError as exc:
+                    posted_ok = self._deliver_result(state, command, result)
+                except (AuthError, ControlPlaneError) as exc:
                     self.log.warning("result %s kept for retry: %s",
                                      command_id, exc)
                     self._note_error("result_post_error", exc)
@@ -1245,9 +1816,17 @@ class AgentPoller:
                 self.log.warning("ignored unsupported command: %s", exc)
                 self._status(state="unsupported_command", channel=channel,
                              last_error=str(exc))
+                posted_ok = False
             except Exception as exc:  # noqa: BLE001
                 self.log.exception("command processing failed: %s", exc)
                 self._note_error("command_error", exc)
+                posted_ok = False
+            finally:
+                self._exit_executing()
+            if posted_ok:
+                self._status(state="polling", channel=channel,
+                             last_result_at=time.time(),
+                             last_result_status=result.get("status"))
 
     def _run_single(self):
         self._status(state="starting")
@@ -1269,8 +1848,17 @@ class AgentPoller:
             while not self.stop_event.is_set():
                 try:
                     self._flush_pending()
+                except Exception as exc:  # noqa: BLE001
+                    self.log.warning("flush pending failed: %s", exc)
+                if not self._try_enter_poll():
+                    if self.stop_event.is_set():
+                        break
+                    self._wait(min(1.0, self.config.poll_interval))
+                    continue
+                try:
                     command = poll_once(self.config)
                 except AuthError as exc:
+                    self._finish_poll(False)
                     self.log.error("authentication failed: %s", exc)
                     self._note_error("auth_error", exc)
                     self._wait(delay)
@@ -1278,38 +1866,40 @@ class AgentPoller:
                                          self.config.max_backoff)
                     continue
                 except (ControlPlaneError, Exception) as exc:  # noqa: BLE001
+                    self._finish_poll(False)
                     self.log.warning("poll failed: %s; retry in %.0fs", exc, delay)
                     self._note_error("poll_error", exc)
                     self._wait(delay)
                     delay = next_backoff(delay, self.config.poll_interval,
                                          self.config.max_backoff)
                     continue
+                except BaseException:
+                    self._finish_poll(False)
+                    raise
 
+                has_command = bool(command)
+                self._finish_poll(has_command)
                 self._note_poll_success()
                 delay = max(1.0, self.config.poll_interval)
-                self._status(state="polling", last_poll_at=time.time(),
-                             last_error=None, consecutive_failures=0)
-                if command:
-                    command_id = command.get("command_id") or command.get("id")
-                    kind = normalize_kind(command.get("kind"))
-                    self.log.info("command %s received: %s", command_id, kind)
-                    self._status(state="executing", last_command_id=command_id,
-                                 last_command_kind=kind)
+                if has_command:
+                    posted_ok = False
                     try:
+                        command_id = command.get("command_id") or command.get("id")
+                        kind = normalize_kind(command.get("kind"))
+                        self.log.info("command %s received: %s", command_id, kind)
+                        self._status(state="executing", last_poll_at=time.time(),
+                                     last_error=None, consecutive_failures=0,
+                                     last_command_id=command_id,
+                                     last_command_kind=kind)
                         result = process_command(self.config, command,
                                                  runner=self.runner)
                         if result.get("status") == "running" and result.get("replayed"):
                             continue
                         state = _state_for(self.config)
+                        posted_ok = False
                         try:
-                            post_result(self.config, command, result)
-                            state.mark_posted(command_id)
-                            self._status(
-                                state="polling",
-                                last_result_at=time.time(),
-                                last_result_status=result.get("status"),
-                            )
-                        except ControlPlaneError as exc:
+                            posted_ok = self._deliver_result(state, command, result)
+                        except (AuthError, ControlPlaneError) as exc:
                             self.log.warning(
                                 "result %s kept for retry: %s",
                                 command_id, exc,
@@ -1319,10 +1909,22 @@ class AgentPoller:
                         self.log.warning("ignored unsupported command: %s", exc)
                         self._status(state="unsupported_command",
                                      last_error=str(exc))
+                        posted_ok = False
                     except Exception as exc:  # noqa: BLE001
                         self.log.exception("command processing failed: %s", exc)
                         self._note_error("command_error", exc)
+                        posted_ok = False
+                    finally:
+                        self._exit_executing()
+                    if posted_ok:
+                        self._status(
+                            state="polling",
+                            last_result_at=time.time(),
+                            last_result_status=result.get("status"),
+                        )
                     continue
+                self._status(state="polling", last_poll_at=time.time(),
+                             last_error=None, consecutive_failures=0)
                 self._wait(self.config.poll_interval)
         finally:
             self._status(state="stopped", stopped_at=time.time())
@@ -1339,6 +1941,9 @@ class AgentPoller:
     def start(self):
         if self.thread and self.thread.is_alive():
             return self.thread
+        with self._idle_cond:
+            self._draining = False
+        self.stop_event.clear()
         self.thread = threading.Thread(target=self._run_guarded,
                                        name="winport-agentpoll", daemon=True)
         self.thread.start()

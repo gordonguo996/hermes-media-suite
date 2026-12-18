@@ -108,7 +108,7 @@ def test_panel_serves_button_and_endpoint_end_to_end(tmp_path):
         try:
             base = "http://127.0.0.1:%d" % port
             html = opener.open(base + "/", timeout=20).read().decode("utf-8")
-            req = urllib.request.Request(base + "/api/diag-export", method="POST", headers={"Origin": base})
+            req = urllib.request.Request(base + "/api/diag-export", method="POST", headers={"Origin": base, "X-Panel-Token": _h.panel_token})
             res = json.loads(opener.open(req, timeout=20).read())
         except (urllib.error.URLError, OSError) as exc:
             last = exc

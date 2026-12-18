@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -117,6 +118,7 @@ class Stage2Ledger:
             self.data["entries"][key] = {
                 "state": RESERVED,
                 "reservation_schema": 2,
+                "pid": os.getpid(),
                 "reserved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 **meta,
             }
@@ -177,6 +179,7 @@ class Stage2Ledger:
             self.data["entries"][key] = {
                 "state": RESERVED,
                 "reservation_schema": 2,
+                "pid": os.getpid(),
                 "reserved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 **meta,
             }

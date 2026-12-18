@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """Run a command on the customer PC with an explicit cwd (inherited cwd is stale)."""
-import json, os, sqlite3, sys, time, urllib.request
+import contextlib, json, os, sqlite3, sys, time, urllib.parse, urllib.request
+
+
+def _sqlite_ro_uri(path):
+    p = os.path.abspath(path)
+    if os.name == "nt":
+        p = "/" + p.replace("\\", "/").lstrip("/")
+        safe = "/:"
+    else:
+        safe = "/"
+    return f"file:{urllib.parse.quote(p, safe=safe)}?mode=ro"
 
 CUST = os.environ.get("PUBLISH_CUSTOMER_ID", "")
 ROOT = os.environ.get(
@@ -8,20 +18,52 @@ ROOT = os.environ.get(
     "/home/ubuntu/workflow/projects/publish_control",
 )
 DB = os.path.join(ROOT, "control.db")
-TOK = [l.split("=", 1)[1].strip() for l in open(os.path.join(ROOT, ".env"))
-       if l.startswith("CONTROL_ADMIN_TOKEN=")][0]
+
+
+def _load_env():
+    env = {}
+    env_path = os.path.join(ROOT, ".env")
+    if os.path.isfile(env_path):
+        with open(env_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip().strip('"\'')
+    return env
+
+
+def _get_token(env):
+    tok = os.environ.get("CONTROL_ADMIN_TOKEN") or env.get("CONTROL_ADMIN_TOKEN")
+    if not tok:
+        raise RuntimeError("CONTROL_ADMIN_TOKEN not configured")
+    return tok
+
+
+def _get_base_url(env):
+    url = os.environ.get("CONTROL_URL") or env.get("CONTROL_URL")
+    if url:
+        return url.rstrip("/")
+    port = os.environ.get("CONTROL_PORT") or env.get("CONTROL_PORT") or "8899"
+    return f"http://127.0.0.1:{port}"
 
 
 def fire(op, args, wait=90):
+    env = _load_env()
+    tok = _get_token(env)
+    base_url = _get_base_url(env)
     body = json.dumps({"customer_id": CUST, "op": op, "args": args}).encode()
-    r = urllib.request.Request("http://127.0.0.1:18977/api/remote/exec", data=body, method="POST")
+    r = urllib.request.Request(f"{base_url}/api/remote/exec", data=body, method="POST")
     r.add_header("Content-Type", "application/json")
-    r.add_header("Authorization", "Bearer " + TOK)
-    oid = json.loads(urllib.request.urlopen(r, timeout=15).read())["id"]
+    r.add_header("Authorization", "Bearer " + tok)
+    with urllib.request.urlopen(r, timeout=15) as resp:
+        oid = json.loads(resp.read())["id"]
     end = time.time() + wait
+    db_uri = _sqlite_ro_uri(DB)
     while time.time() < end:
-        row = sqlite3.connect(DB).execute("select status,result from remote_ops where id=?", (oid,)).fetchone()
-        if row[0] in ("done", "failed"):
+        with contextlib.closing(sqlite3.connect(db_uri, uri=True)) as conn:
+            row = conn.execute("select status,result from remote_ops where id=?", (oid,)).fetchone()
+        if row and row[0] in ("done", "failed"):
             return row[0], json.loads(row[1] or "{}")
         time.sleep(1)
     return "timeout", {}

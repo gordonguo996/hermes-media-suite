@@ -416,9 +416,26 @@ def validate_manifest(manifest: dict, *, current_version: str,
             return {"ok": False, "reason": f"file mode out of range: {rel}"}
         normalized.append({"path": rel, "sha256": digest.lower(),
                            "size": size, "mode": mode})
+    raw_removed = manifest.get("removed", [])
+    if raw_removed is None:
+        raw_removed = []
+    if not isinstance(raw_removed, list):
+        return {"ok": False, "reason": "removed must be a list"}
+    removed = []
+    for path_item in raw_removed:
+        try:
+            rel = normalize_rel_path(path_item)
+        except UpdateError as exc:
+            return {"ok": False, "reason": str(exc)}
+        key = rel.lower()
+        if key in seen:
+            return {"ok": False, "reason": f"duplicate or conflicting file path: {rel}"}
+        seen.add(key)
+        removed.append(rel)
     return {"ok": True, "version": manifest["version"],
             "min_version": manifest["min_version"],
-            "files": normalized, "public_key": bytes(public_key),
+            "files": normalized, "removed": removed,
+            "public_key": bytes(public_key),
             "manifest": manifest}
 
 
@@ -508,22 +525,353 @@ def stage_patch(zip_path: Path, files: list, stage_dir: Path) -> list:
 # --------------------------------------------------------------------------- #
 
 
-def _queue_busy(layout: Layout) -> str:
-    queue_lock = Path(layout.run) / "publish-queue.lock"
-    if queue_lock.exists() and lock_is_held(queue_lock):
-        return "publish queue lock is held"
-    for path in sorted((Path(layout.run) / "publish-queue").glob("*.json")):
+def _run_dirs(layout: Layout) -> list[Path]:
+    dirs = [Path(layout.run)]
+    customers_dir = Path(layout.data) / "customers"
+    if customers_dir.is_dir():
         try:
-            job = read_json(path, default={})
-        except (OSError, ValueError):
-            return f"unreadable publish job: {path.name}"
-        if isinstance(job, dict) and job.get("status") in INFLIGHT_STATUSES:
-            return f"publish job {job.get('job_id') or path.stem} is {job.get('status')}"
-    lock_dir = Path(layout.run) / "publish-locks"
-    if lock_dir.exists():
-        for path in lock_dir.glob("*.lock"):
-            if lock_is_held(path):
-                return "a publish environment lock is held"
+            for child in sorted(customers_dir.iterdir()):
+                if child.is_dir():
+                    dirs.append(child / "run")
+        except OSError:
+            pass
+    return dirs
+
+
+def _agentpoll_instances(layout: Layout) -> tuple[object | None, list[object]]:
+    try:
+        from . import agentpoll
+    except Exception:
+        return None, []
+    instances: list[object] = []
+    try:
+        import gc
+        target_data = Path(layout.data).resolve()
+        cls_candidates = tuple(
+            obj for obj in vars(agentpoll).values() if isinstance(obj, type)
+        )
+        for cls in cls_candidates:
+            for obj in gc.get_referrers(cls):
+                if not isinstance(obj, cls):
+                    continue
+                obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
+                obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
+                if obj_data is not None:
+                    try:
+                        if Path(obj_data).resolve() != target_data:
+                            continue
+                    except OSError:
+                        continue
+                if obj not in instances:
+                    instances.append(obj)
+    except Exception:
+        pass
+    return agentpoll, instances
+
+
+def _set_agentpoll_draining(layout: Layout, draining: bool) -> None:
+    mod, instances = _agentpoll_instances(layout)
+    if mod is None:
+        return
+    fn_names = ("begin_drain", "set_draining", "drain") if draining else (
+        "resume_from_drain", "cancel_drain", "end_drain", "resume", "set_draining", "undrain"
+    )
+    for target in (mod, *instances):
+        applied = False
+        for fn_name in fn_names:
+            fn = getattr(target, fn_name, None)
+            if callable(fn):
+                try:
+                    fn(draining) if fn_name == "set_draining" else fn()
+                    applied = True
+                    break
+                except TypeError:
+                    try:
+                        fn()
+                        applied = True
+                        break
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        if applied:
+            continue
+        for attr_name in ("draining", "_draining"):
+            ev = getattr(target, attr_name, None)
+            if ev is not None and callable(getattr(ev, "set", None)) and callable(getattr(ev, "clear", None)):
+                try:
+                    ev.set() if draining else ev.clear()
+                    applied = True
+                    break
+                except Exception:
+                    pass
+            elif isinstance(ev, bool) or (target is not mod and hasattr(target, attr_name)):
+                try:
+                    setattr(target, attr_name, draining)
+                    applied = True
+                    break
+                except Exception:
+                    pass
+
+
+def _drain_agentpoll(layout: Layout) -> bool:
+    mod, instances = _agentpoll_instances(layout)
+    if mod is None:
+        return not _queue_busy(layout)
+    _set_agentpoll_draining(layout, True)
+    for target in (*instances, mod):
+        for fn_name in ("begin_drain", "drain", "wait_drained", "wait_idle"):
+            fn = getattr(target, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                res = fn(wait=True) if fn_name in ("begin_drain", "drain") else fn()
+            except TypeError:
+                try:
+                    res = fn()
+                except Exception:
+                    return False
+            except Exception:
+                return False
+            if res is False:
+                return False
+            break
+    return not _queue_busy(layout)
+
+
+def _agentpoll_target_threads(target: object) -> list[object]:
+    threads = []
+    for t_attr in ("thread", "_thread", "worker", "_worker", "poller", "_poller"):
+        th = getattr(target, t_attr, None)
+        if th is not None and callable(getattr(th, "is_alive", None)):
+            threads.append(th)
+    return threads
+
+
+def _agentpoll_target_alive(target: object) -> tuple[bool, bool]:
+    threads = _agentpoll_target_threads(target)
+    if threads:
+        try:
+            return all(bool(th.is_alive()) for th in threads), True
+        except Exception:
+            pass
+    is_alive = getattr(target, "is_alive", None)
+    if callable(is_alive):
+        try:
+            return bool(is_alive()), True
+        except Exception:
+            pass
+    return True, False
+
+
+def _resume_agentpoll(layout: Layout) -> None:
+    _set_agentpoll_draining(layout, False)
+    mod, instances = _agentpoll_instances(layout)
+    if mod is None:
+        return
+    for target in (*instances, mod):
+        stopped = False
+        events = []
+        for ev_name in ("stop_event", "_stop_event"):
+            ev = getattr(target, ev_name, None)
+            if ev is not None:
+                if callable(getattr(ev, "is_set", None)):
+                    try:
+                        if ev.is_set():
+                            stopped = True
+                    except Exception:
+                        pass
+                if callable(getattr(ev, "clear", None)):
+                    events.append(ev)
+        if target is mod:
+            for ev in events:
+                try:
+                    ev.clear()
+                except Exception:
+                    pass
+            continue
+        alive, has_check = _agentpoll_target_alive(target)
+        if alive and not stopped:
+            for ev in events:
+                try:
+                    ev.clear()
+                except Exception:
+                    pass
+            continue
+        if stopped and alive:
+            for th in _agentpoll_target_threads(target):
+                join_fn = getattr(th, "join", None)
+                if callable(join_fn) and th is not threading.current_thread():
+                    try:
+                        join_fn(timeout=5.0)
+                    except Exception:
+                        pass
+        for ev in events:
+            try:
+                ev.clear()
+            except Exception:
+                pass
+        alive, has_check = _agentpoll_target_alive(target)
+        if alive and not stopped:
+            continue
+        restarted = False
+        for fn_name in ("restart", "start"):
+            fn = getattr(target, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                fn()
+            except Exception:
+                continue
+            now_alive, now_has_check = _agentpoll_target_alive(target)
+            if now_alive or not (has_check or now_has_check):
+                restarted = True
+                break
+        if not restarted:
+            log_event(layout, "failed to restart stopped agentpoll thread")
+
+
+def _stop_and_drain_agentpoll(layout: Layout) -> bool:
+    mod, instances = _agentpoll_instances(layout)
+    if mod is None:
+        return not _queue_busy(layout)
+    _set_agentpoll_draining(layout, True)
+    for target in (*instances, mod):
+        stop_fn = getattr(target, "stop", None)
+        if not callable(stop_fn):
+            continue
+        try:
+            res = stop_fn(wait=True)
+        except TypeError:
+            continue
+        except Exception:
+            return False
+        if res is False:
+            return False
+    return not _queue_busy(layout)
+
+
+def _agentpoll_busy(layout: Layout) -> bool:
+    try:
+        from . import agentpoll
+    except Exception:
+        return False
+    for name in ("is_busy", "active_count"):
+        attr = getattr(agentpoll, name, None)
+        try:
+            val = attr() if callable(attr) else attr
+            if bool(val) if isinstance(val, bool) else (isinstance(val, int) and val > 0):
+                return True
+        except Exception:
+            pass
+    try:
+        import gc
+        target_data = Path(layout.data).resolve()
+        cls_candidates = tuple(
+            obj for obj in vars(agentpoll).values() if isinstance(obj, type)
+        )
+        if not cls_candidates:
+            return False
+        for cls in cls_candidates:
+            for obj in gc.get_referrers(cls):
+                if not isinstance(obj, cls):
+                    continue
+                obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
+                obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
+                if obj_data is not None:
+                    try:
+                        if Path(obj_data).resolve() != target_data:
+                            continue
+                    except OSError:
+                        continue
+                for attr_name in ("is_busy", "busy", "active_count"):
+                    if not hasattr(obj, attr_name):
+                        continue
+                    attr = getattr(obj, attr_name)
+                    try:
+                        val = attr() if callable(attr) else attr
+                    except Exception:
+                        continue
+                    if isinstance(val, bool) and val:
+                        return True
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def _control_service_busy(layout: Layout) -> bool:
+    try:
+        from .remote_channel import ControlService
+    except Exception:
+        return False
+    busy = getattr(ControlService, "busy", None)
+    if busy is not None and callable(getattr(busy, "locked", None)):
+        try:
+            if busy.locked():
+                return True
+        except Exception:
+            pass
+    try:
+        import gc
+        target_data = Path(layout.data).resolve()
+        for obj in gc.get_referrers(ControlService):
+            if not isinstance(obj, ControlService):
+                continue
+            obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
+            obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
+            if obj_data is not None:
+                try:
+                    if Path(obj_data).resolve() != target_data:
+                        continue
+                except OSError:
+                    continue
+            inst_busy = getattr(obj, "busy", None)
+            if inst_busy is not None and callable(getattr(inst_busy, "locked", None)) and inst_busy.locked():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _queue_busy(layout: Layout) -> str:
+    for run_dir in _run_dirs(layout):
+        queue_lock = run_dir / "publish-queue.lock"
+        if queue_lock.exists() and lock_is_held(queue_lock):
+            return "publish queue lock is held"
+        for path in sorted((run_dir / "publish-queue").glob("*.json")):
+            try:
+                job = read_json(path, default={})
+            except (OSError, ValueError):
+                return f"unreadable publish job: {path.name}"
+            if isinstance(job, dict) and job.get("status") in INFLIGHT_STATUSES:
+                return f"publish job {job.get('job_id') or path.stem} is {job.get('status')}"
+        lock_dir = run_dir / "publish-locks"
+        if lock_dir.exists():
+            for path in sorted(lock_dir.glob("*.lock")):
+                if lock_is_held(path):
+                    return "a publish environment lock is held"
+        status_path = run_dir / "agentpoll-status.json"
+        if status_path.exists():
+            try:
+                poll_status = read_json(status_path, default={})
+            except (OSError, ValueError):
+                poll_status = {}
+            if isinstance(poll_status, dict):
+                try:
+                    active_count = int(poll_status.get("active_count") or poll_status.get("inflight") or 0)
+                except (TypeError, ValueError):
+                    active_count = 0
+                if (poll_status.get("state") == "executing"
+                        or poll_status.get("busy") is True
+                        or poll_status.get("is_busy") is True
+                        or active_count > 0):
+                    return "agentpoll is executing a command"
+    if _agentpoll_busy(layout):
+        return "agentpoll is executing a command"
+    if _control_service_busy(layout):
+        return "remote control service is busy"
     return ""
 
 
@@ -587,6 +935,17 @@ def _cleanup_atomic_temps(program: Path) -> None:
                 path.unlink()
             except OSError:
                 pass
+
+
+def _prune_empty_parents(program: Path, destination: Path) -> None:
+    root = Path(program).resolve()
+    parent = Path(destination).parent.resolve()
+    while parent != root and root in parent.parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
 
 
 def create_backup(program: Path, backup_dir: Path, files: list,
@@ -659,7 +1018,8 @@ def create_backup(program: Path, backup_dir: Path, files: list,
     return record
 
 
-def _refresh_program_manifest(program: Path, staged: list, target_version: str) -> None:
+def _refresh_program_manifest(program: Path, staged: list, target_version: str,
+                              removed: list | None = None) -> None:
     manifest_path = Path(program) / "MANIFEST.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
@@ -668,22 +1028,28 @@ def _refresh_program_manifest(program: Path, staged: list, target_version: str) 
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise UpdateError("local MANIFEST.json has no file map")
     files = manifest["files"]
+    removed_lower = {rel.lower() for rel in (removed or [])}
+    if removed_lower:
+        for existing_key in [k for k in files if k.lower() in removed_lower]:
+            files.pop(existing_key, None)
     for item in staged:
         files[item["path"]] = {"sha256": item["sha256"], "bytes": item["size"]}
     version_bytes = (target_version + "\n").encode("utf-8")
     files["VERSION"] = {"sha256": sha256_bytes(version_bytes), "bytes": len(version_bytes)}
     manifest["version"] = target_version
     write_json(manifest_path, manifest)
-    _refresh_sha256sums(program, staged, target_version)
+    _refresh_sha256sums(program, staged, target_version, removed=removed)
 
 
-def _refresh_sha256sums(program: Path, staged: list, target_version: str) -> None:
+def _refresh_sha256sums(program: Path, staged: list, target_version: str,
+                        removed: list | None = None) -> None:
     """Keep the shipped, human-readable index consistent with MANIFEST.json."""
     path = Path(program) / "SHA256SUMS.txt"
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return
+    removed_lower = {rel.lower() for rel in (removed or [])}
     updates = {item["path"]: item["sha256"] for item in staged}
     updates["VERSION"] = sha256_bytes((target_version + "\n").encode("utf-8"))
     updates["MANIFEST.json"] = sha256_file(Path(program) / "MANIFEST.json")
@@ -692,6 +1058,8 @@ def _refresh_sha256sums(program: Path, staged: list, target_version: str) -> Non
     for line in lines:
         if len(line) >= 66 and line[64:66] == "  ":
             rel = line[66:]
+            if rel.lower() in removed_lower:
+                continue
             if rel not in values:
                 order.append(rel)
             values[rel] = line[:64].lower()
@@ -711,7 +1079,9 @@ def apply_update(job: dict, *, fail_after: int | None = None) -> dict:
     """Commit staged files in order; caller MUST rollback on any exception."""
     program = Path(job["program"])
     backup_dir = Path(job["backup_dir"])
-    backup = create_backup(program, backup_dir, job["files"],
+    removed = [normalize_rel_path(p) for p in (job.get("removed") or [])]
+    all_targets = list(job["files"]) + [{"path": rel} for rel in removed]
+    backup = create_backup(program, backup_dir, all_targets,
                            from_version=job["from_version"])
     by_path = {entry["path"]: entry for entry in backup["files"]}
     job["status"] = "applying"
@@ -740,7 +1110,18 @@ def apply_update(job: dict, *, fail_after: int | None = None) -> dict:
         write_json(job["journal_path"], job)
         if fail_after is not None and applied >= fail_after:
             raise UpdateError("injected interruption after file replacement")
-    _refresh_program_manifest(program, job["files"], job["target_version"])
+    for rel in removed:
+        destination = program / rel
+        destination.unlink(missing_ok=True)
+        _prune_empty_parents(program, destination)
+        applied += 1
+        by_path[rel]["applied"] = True
+        job["applied"] = applied
+        write_json(job["journal_path"], job)
+        if fail_after is not None and applied >= fail_after:
+            raise UpdateError("injected interruption after file removal")
+    _refresh_program_manifest(program, job["files"], job["target_version"],
+                              removed=removed)
     _write_version(program, job["target_version"])
     job["status"] = "applied"
     job["applied"] = applied
@@ -760,7 +1141,10 @@ def rollback_update(job: dict) -> dict:
     # the next startup/recovery pass instead.
     if not isinstance(backup, dict) or backup.get("ok") is not True:
         raise UpdateError("backup is incomplete; rollback refused")
-    expected_paths = {item.get("path") for item in (job.get("files") or [])
+    removed_items = [{"path": rel} for rel in (job.get("removed") or [])
+                     if isinstance(rel, str)]
+    all_items = list(job.get("files") or []) + removed_items
+    expected_paths = {item.get("path") for item in all_items
                       if isinstance(item, dict)}
     backup_paths = {entry.get("path") for entry in (backup.get("files") or [])
                     if isinstance(entry, dict)}
@@ -771,7 +1155,7 @@ def rollback_update(job: dict) -> dict:
     job["status"] = "restoring"
     write_json(job["journal_path"], job)
     file_entries = {entry["path"]: entry for entry in (backup.get("files") or [])}
-    for item in reversed(job.get("files") or []):
+    for item in reversed(all_items):
         rel = item["path"]
         entry = file_entries.get(rel)
         destination = program / rel
@@ -784,6 +1168,7 @@ def rollback_update(job: dict) -> dict:
                 raise UpdateError(f"rollback verification failed: {rel}")
         else:
             destination.unlink(missing_ok=True)
+            _prune_empty_parents(program, destination)
     for entry in reversed(backup.get("meta") or []):
         destination = program / entry["path"]
         if entry.get("had_previous"):
@@ -1371,6 +1756,9 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
     lock = FileLock(update_dir(layout) / "update.lock")
     if not lock.acquire():
         return {"status": "busy"}
+    draining_entered = False
+    supervisor = None
+    handoff_complete = False
     try:
         idle = idle_verdict(layout)
         if not idle["idle"]:
@@ -1411,8 +1799,12 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
                                  sleep=sleep)
         stage = update_dir(layout) / f"stage-{target}"
         staged = stage_patch(zip_path, verdict["files"], stage)
+        draining_entered = True
+        _set_agentpoll_draining(layout, True)
         idle = idle_verdict(layout)
         if not idle["idle"]:
+            _resume_agentpoll(layout)
+            draining_entered = False
             log_event(layout, "update commit deferred: " + idle["reason"])
             write_status(layout, "idle", version=current)
             return {"status": "deferred", "reason": idle["reason"]}
@@ -1429,6 +1821,7 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
             "old_pid": int(old_pid or os.getpid()),
             "health_url": health_url,
             "files": staged,
+            "removed": verdict.get("removed") or [],
             "stage_dir": str(stage),
             "backup_dir": str(backup_dir),
             "agent_command": list(agent_command or [
@@ -1440,6 +1833,13 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
             "created_at": _now_iso(),
             "journal_path": str(update_dir(layout) / "transaction.json"),
         }
+        if not _drain_agentpoll(layout):
+            reason = _queue_busy(layout) or "agentpoll did not finish draining"
+            _resume_agentpoll(layout)
+            draining_entered = False
+            log_event(layout, "update commit deferred: " + reason)
+            write_status(layout, "idle", version=current)
+            return {"status": "deferred", "reason": reason}
         write_json(job["journal_path"], job)
         write_status(layout, "ready", version=target)
         supervisor = spawn_supervisor(layout, job)
@@ -1455,13 +1855,38 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
             raise UpdateError("supervisor did not become ready")
         if supervisor.poll() is not None:
             raise UpdateError(f"supervisor exited before handoff ({supervisor.returncode})")
+        if not _drain_agentpoll(layout):
+            _stop_process(supervisor)
+            reason = _queue_busy(layout) or "agentpoll did not finish draining"
+            _resume_agentpoll(layout)
+            draining_entered = False
+            log_event(layout, "update restart aborted: " + reason)
+            write_status(layout, "idle", version=current)
+            return {"status": "deferred", "reason": reason}
         write_status(layout, "restarting", version=target)
         log_event(layout, "requesting normal agent shutdown for restart")
         if callable(shutdown):
-            shutdown()
+            if shutdown() is False:
+                _stop_process(supervisor)
+                _resume_agentpoll(layout)
+                draining_entered = False
+                reason = "agent shutdown/drain returned False"
+                log_event(layout, "update restart aborted: " + reason)
+                write_status(layout, "idle", version=current)
+                return {"status": "deferred", "reason": reason}
+        if not _stop_and_drain_agentpoll(layout):
+            _stop_process(supervisor)
+            _resume_agentpoll(layout)
+            draining_entered = False
+            reason = _queue_busy(layout) or "agentpoll did not stop"
+            log_event(layout, "update restart aborted: " + reason)
+            write_status(layout, "idle", version=current)
+            return {"status": "deferred", "reason": reason}
+        handoff_complete = True
         return {"status": "restarting", "version": target,
                 "supervisor_pid": supervisor.pid}
     except Exception as exc:
+        _stop_process(supervisor)
         reason = _safe_reason(exc)
         log_event(layout, "update attempt failed: " + reason)
         try:
@@ -1471,6 +1896,8 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
         write_status(layout, "failed", version=current, detail=reason)
         return {"status": "failed", "reason": reason}
     finally:
+        if draining_entered and not handoff_complete:
+            _resume_agentpoll(layout)
         lock.release()
 
 

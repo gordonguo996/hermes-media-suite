@@ -106,7 +106,7 @@ def normalize_customer_id(value) -> str:
 #: prevents a second execution when the first result was already persisted.
 COMMAND_LEASE_SECONDS = float(os.environ.get("COMMAND_LEASE_SECONDS", "300"))
 
-_TERMINAL_STATUSES = ("done", "failed", "cancelled", "error")
+_TERMINAL_STATUSES = ("done", "failed", "cancelled", "error", "needs_reconcile")
 _init_lock = threading.Lock()
 _initialized = set()
 
@@ -702,6 +702,18 @@ def activate_device(customer_id: str, device_id: str, rotate_token=True):
             c.execute(
                 "UPDATE customers SET active_device_id=?, updated=? "
                 "WHERE customer_id=?", (device_id, now, customer_id))
+        c.execute(
+            "UPDATE commands SET status='needs_reconcile', "
+            "error=COALESCE(error, 'device epoch bumped before completion'), updated=? "
+            "WHERE customer_id=? AND device_id=? AND status IN ('queued','running') "
+            "AND coalesce(binding_epoch,0) < ?",
+            (now, customer_id, device_id, epoch))
+        c.execute(
+            "UPDATE remote_ops SET status='needs_reconcile', updated=? "
+            "WHERE customer_id=? AND device_id=? AND status IN ('queued','running') "
+            "AND coalesce(binding_epoch,0) < ?",
+            (now, customer_id, device_id, epoch))
+        _release_unpublished_claims(c, customer_id, device_id)
         _device_event(c, customer_id, device_id, "activated",
                       {"binding_epoch": epoch, "token_rotated": bool(rotate_token)})
         c.commit()
@@ -751,10 +763,17 @@ def rotate_device_token(customer_id: str, device_id: str):
         # rows would block every new request with 409 forever.  Retire them
         # (do not delete: they are the audit trail of what the operator sent).
         c.execute(
+            "UPDATE commands SET status='needs_reconcile', "
+            "error=COALESCE(error, 'device token rotated before completion'), updated=? "
+            "WHERE customer_id=? AND device_id=? AND status IN ('queued','running') "
+            "AND coalesce(binding_epoch,0) < ?",
+            (now, customer_id, device_id, epoch))
+        c.execute(
             "UPDATE remote_ops SET status='needs_reconcile', updated=? "
             "WHERE customer_id=? AND device_id=? AND status IN ('queued','running') "
             "AND coalesce(binding_epoch,0) < ?",
             (now, customer_id, device_id, epoch))
+        _release_unpublished_claims(c, customer_id, device_id)
         c.commit()
         return {
             "ok": True,
@@ -1006,18 +1025,48 @@ def _claim_materials(c, customer_id, device, payload, command_id):
 def _release_unpublished_claims(c, customer_id, device_id):
     """Release claims that can no longer become a publish.
 
-    A claim tied to queued/running/needs_reconcile/done work is never released:
-    the outcome is unknown or already published.  Failed/cancelled work (or no
-    command at all) is safe to hand to a replacement machine.
+    A claim tied to queued/running/needs_reconcile work or a done publish with
+    receipt is never released: the outcome is unknown or already published.
+    Failed/cancelled work (or prepare-only done without receipt) is safe to
+    hand to a replacement machine.
     """
     now = time.time()
-    c.execute(
-        "UPDATE device_material_claims SET status='released', updated=? "
-        "WHERE customer_id=? AND device_id=? AND status='claimed' "
-        "AND (command_id IS NULL OR NOT EXISTS ("
-        " SELECT 1 FROM commands c WHERE c.id=device_material_claims.command_id "
-        " AND c.status IN ('queued','running','needs_reconcile','done')))",
-        (now, customer_id, device_id))
+    protected_ids = set()
+    protected_hashes = set()
+    rows = c.execute(
+        "SELECT id, payload, status, result, material_sha256 FROM commands "
+        "WHERE customer_id=? AND device_id=? "
+        "AND status IN ('queued','running','needs_reconcile','done')",
+        (customer_id, device_id)).fetchall()
+    for r in rows:
+        if r["status"] == "done":
+            try:
+                res = json.loads(r["result"] or "{}")
+            except Exception:
+                res = {}
+            if not _published_evidence(r["payload"], res):
+                continue
+        protected_ids.add(r["id"])
+        if r["material_sha256"]:
+            protected_hashes.add(str(r["material_sha256"]).strip().lower())
+        try:
+            payload = json.loads(r["payload"] or "{}")
+            protected_hashes.update(_material_hashes(payload))
+        except Exception:
+            pass
+    claims = c.execute(
+        "SELECT material_sha256, command_id FROM device_material_claims "
+        "WHERE customer_id=? AND device_id=? AND status='claimed'",
+        (customer_id, device_id)).fetchall()
+    for cl in claims:
+        sha = cl["material_sha256"]
+        cid = cl["command_id"]
+        if (cid and cid in protected_ids) or (sha in protected_hashes):
+            continue
+        c.execute(
+            "UPDATE device_material_claims SET status='released', updated=? "
+            "WHERE customer_id=? AND device_id=? AND material_sha256=? AND status='claimed'",
+            (now, customer_id, device_id, sha))
 
 
 def _save_settings(c, customer_id, body):
@@ -1674,9 +1723,11 @@ def record_result(customer_id: str, command_id: str, status: str = "done",
         status = "done"
     elif status in ("error", "exception"):
         status = "failed"
-    if status not in ("done", "failed", "cancelled"):
+    if status not in ("done", "failed", "cancelled", "needs_reconcile"):
         status = "failed"
     result = result if isinstance(result, dict) else {"value": result}
+    if status != "done" and result.get("needs_reconcile"):
+        status = "needs_reconcile"
     now = time.time()
 
     c = conn()
@@ -1708,10 +1759,23 @@ def record_result(customer_id: str, command_id: str, status: str = "done",
             ),
         )
         if status == "done" and _published_evidence(row["payload"], result):
+            try:
+                hashes = _material_hashes(json.loads(row["payload"] or "{}"))
+            except Exception:
+                hashes = []
+            if row["material_sha256"] and row["material_sha256"] not in hashes:
+                hashes.append(row["material_sha256"])
             c.execute(
                 "UPDATE device_material_claims SET status='published', updated=? "
                 "WHERE customer_id=? AND command_id=?",
                 (now, customer_id, row["id"]))
+            for sha in hashes:
+                c.execute(
+                    "UPDATE device_material_claims SET status='published', updated=? "
+                    "WHERE customer_id=? AND device_id=? AND material_sha256=?",
+                    (now, customer_id, row["device_id"], sha))
+        elif status in ("failed", "cancelled") and row["device_id"]:
+            _release_unpublished_claims(c, customer_id, row["device_id"])
         c.commit()
         row = c.execute("SELECT * FROM commands WHERE id=?", (row["id"],)).fetchone()
         return _command_dict(row), False
@@ -1801,9 +1865,26 @@ _INBOUND_PATHS = (
 )
 
 
+MAX_BODY_BYTES = int(os.environ.get("CONTROL_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
+SOCKET_TIMEOUT_SECONDS = float(os.environ.get("CONTROL_SOCKET_TIMEOUT", "30"))
+
+
+class BodyTooLarge(Exception):
+    """Request payload exceeds MAX_BODY_BYTES."""
+
+
+class BadBodyEncoding(Exception):
+    """Malformed chunked encoding or body framing."""
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PublishControl/2.0"
+    timeout = SOCKET_TIMEOUT_SECONDS
+
+    def setup(self):
+        self.request.settimeout(SOCKET_TIMEOUT_SECONDS)
+        super().setup()
 
     def log_message(self, *args):
         pass
@@ -1855,14 +1936,57 @@ class H(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+    def _read_chunked(self) -> bytes:
+        chunks = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65537)
+            if not line or len(line) > 65536:
+                raise BadBodyEncoding("invalid chunk header")
+            head = line.split(b";", 1)[0].strip()
+            try:
+                size = int(head, 16)
+            except ValueError as exc:
+                raise BadBodyEncoding("invalid chunk size") from exc
+            if size < 0:
+                raise BadBodyEncoding("negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(65537)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if total + size > MAX_BODY_BYTES:
+                raise BodyTooLarge("request body too large")
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise BadBodyEncoding("truncated chunk")
+            crlf = self.rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                raise BadBodyEncoding("missing chunk terminator")
+            chunks.append(data)
+            total += size
+        return b"".join(chunks)
+
     def _body(self):
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length)
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            raw = self._read_chunked()
+        else:
+            cl = self.headers.get("Content-Length")
+            if cl is None:
+                return {}
+            try:
+                length = int(cl)
+            except ValueError as exc:
+                raise BadBodyEncoding("invalid Content-Length") from exc
+            if length < 0:
+                raise BadBodyEncoding("negative Content-Length")
+            if length == 0:
+                return {}
+            if length > MAX_BODY_BYTES:
+                raise BodyTooLarge("request body too large")
+            raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
             return data if isinstance(data, dict) else {}
@@ -2215,6 +2339,15 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             return self._post_dispatch()
+        except BodyTooLarge as exc:
+            self.close_connection = True
+            return self._send(413, {"ok": False, "code": "PAYLOAD_TOO_LARGE", "error": str(exc)})
+        except BadBodyEncoding as exc:
+            self.close_connection = True
+            return self._send(400, {"ok": False, "code": "BAD_REQUEST_BODY", "error": str(exc)})
+        except (TimeoutError, OSError):
+            self.close_connection = True
+            return
         except MaterialDeviceConflict as exc:
             return self._send(409, {
                 "ok": False, "code": "MATERIAL_DEVICE_CONFLICT",
@@ -2583,6 +2716,15 @@ class H(BaseHTTPRequestHandler):
     def _update_customer(self):
         try:
             return self._update_customer_dispatch()
+        except BodyTooLarge as exc:
+            self.close_connection = True
+            return self._send(413, {"ok": False, "code": "PAYLOAD_TOO_LARGE", "error": str(exc)})
+        except BadBodyEncoding as exc:
+            self.close_connection = True
+            return self._send(400, {"ok": False, "code": "BAD_REQUEST_BODY", "error": str(exc)})
+        except (TimeoutError, OSError):
+            self.close_connection = True
+            return
         except DeviceBindingError as exc:
             return self._send(409, {"ok": False, "code": "DEVICE_BINDING_REJECTED", "error": str(exc)})
 

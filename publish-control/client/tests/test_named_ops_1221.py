@@ -181,17 +181,24 @@ class PlanEditTests(_Base):
 
 
 class LedgerAndExportTests(_Base):
-    def test_unblock_removes_only_reserved(self):
+    def test_unblock_removes_only_orphan_reserved(self):
         ledger = Stage2Ledger(str(self.layout.stage2_ledger))
         with ledger.locked():
             ledger.data.setdefault("entries", {}).update(
-                {"k1": {"state": RESERVED}, "k2": {"state": CONSUMED}})
+                {"k1": {"state": RESERVED, "pid": 999999,
+                        "reserved_at": "2020-01-01T00:00:00+00:00"},
+                 "k2": {"state": CONSUMED},
+                 "k3": {"state": RESERVED,
+                        "reserved_at": "2020-01-01T00:00:00+00:00"},
+                 "k4": {"state": "UNKNOWN"}})
             ledger.save()
         out = named_ops.ledger_unblock(self.layout)
+        # Only an orphan RESERVED row with a dead owner pid and no submit
+        # intent may be removed; unknown-owner RESERVED (k3) and UNKNOWN stay.
         self.assertEqual(out["removed"], {"k1": RESERVED})
         self.assertTrue(out["backup"])
         left = json.loads(Path(self.layout.stage2_ledger).read_text(encoding="utf-8"))["entries"]
-        self.assertEqual(list(left), ["k2"])
+        self.assertEqual(sorted(left), ["k2", "k3", "k4"])
 
     def test_export_listing(self):
         d = self.layout.data / "out" / "douyin"

@@ -428,7 +428,8 @@ def _get_json(page, url, *, timeout_ms=30000):
         raise ConfigError("星图后台返回的数据无法识别，请稍后重试。") from exc
 
 
-def collect_via_cdp(layout, cdp_url=None, port=None, *, day=None, suffix="") -> dict:
+def collect_via_cdp(layout, cdp_url=None, port=None, *, day=None, suffix="",
+                    env_id=None, lock_held: bool = False) -> dict:
     """Attach to the open browser and collect task + work-level data."""
     cdp_url = cdp_url or f"http://127.0.0.1:{port or DEFAULT_CDP_PORT}"
     try:
@@ -438,9 +439,15 @@ def collect_via_cdp(layout, cdp_url=None, port=None, *, day=None, suffix="") -> 
             "当前运行环境缺少浏览器组件，暂时无法取数，请在客户机重试。",
             exit_code=EXIT_GATE_RED) from exc
 
+    from contextlib import nullcontext
+    from .cli import resolve_env_id, acquire_env_lock
+    resolved_env_id = str(env_id).strip() if env_id else resolve_env_id(layout, port=port, cdp_url=cdp_url)
+    lock_ctx = nullcontext() if lock_held else acquire_env_lock(layout, resolved_env_id)
+    if lock_ctx is None:
+        raise ConfigError("当前浏览器环境正在执行发布或保活任务，请稍后重试取数。")
     captured = []
     page = None
-    with sync_playwright() as pw:
+    with lock_ctx, sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(cdp_url)
         contexts = browser.contexts
         if not contexts:

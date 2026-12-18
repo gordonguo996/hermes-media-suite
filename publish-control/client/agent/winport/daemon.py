@@ -157,6 +157,10 @@ class Daemon:
                 continue
             info["checked"] += 1
             env_id = getattr(env, "env_id", "?")
+            lock = self._try_acquire_env_lock(env_id)
+            if lock is None:
+                info["skipped"].append(env_id)
+                continue
             try:
                 if chrome.port_open(port):
                     # 1.2.216: a listening port is not a working browser.
@@ -199,6 +203,8 @@ class Daemon:
             except Exception as exc:      # never take the heartbeat down
                 info["errors"].append(f"{env_id}: {type(exc).__name__}: {exc}")
                 state[env_id] = time.monotonic() + 300
+            finally:
+                lock.release()
         if out_of_time:
             info["budget_exhausted"] = True
         return info
@@ -342,14 +348,48 @@ class Daemon:
                     running.append(channel)
         return running
 
+    def _try_acquire_env_lock(self, env_id):
+        import hashlib
+        from .lock import FileLock
+        digest = hashlib.sha256(str(env_id).encode()).hexdigest()[:24]
+        lock = FileLock(self.layout.run / "publish-locks" / (digest + ".lock"))
+        try:
+            if lock.acquire(blocking=False):
+                return lock
+        except TypeError:
+            try:
+                if lock.acquire(timeout=0):
+                    return lock
+            except Exception:
+                return None
+        except Exception:
+            return None
+        return None
+
     def _recheck(self, running) -> None:
         from . import login_check
-        if callable(self.channel_checker):
-            rows = self.channel_checker(running)
-        else:
-            rows = [login_check.check_channel(self.layout, channel)
-                    for channel in running]
-        login_check.persist(self.layout, rows)
+        locked = {}
+        eligible = []
+        try:
+            for ch in running:
+                eid = getattr(ch, "env_id", None)
+                if eid not in locked:
+                    locked[eid] = self._try_acquire_env_lock(eid)
+                if locked[eid] is not None:
+                    eligible.append(ch)
+            if not eligible:
+                return
+            if callable(self.channel_checker):
+                rows = self.channel_checker(eligible)
+            else:
+                rows = [login_check.check_channel(self.layout, channel)
+                        for channel in eligible]
+        finally:
+            for lk in locked.values():
+                if lk is not None:
+                    lk.release()
+        if rows:
+            login_check.persist(self.layout, rows)
         for row in rows:
             self.logger.info("login re-check %s: %s (%s)", row["channel_id"],
                              row["status"], row.get("reason", ""))

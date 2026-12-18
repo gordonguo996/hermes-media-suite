@@ -104,13 +104,16 @@ def test_stopping_poller_does_not_write_error(tmp_path, monkeypatch):
     stop_event = threading.Event()
     stop_event.set()
     poller = _poller(layout, stop_event=stop_event)
+    calls = []
 
     def _unauthorized(*_args, **_kwargs):
+        calls.append(1)
         raise agentpoll.AuthError("HTTP 401")
 
     monkeypatch.setattr(agentpoll, "poll_once", _unauthorized)
-    with pytest.raises(agentpoll.AuthError):
-        poller.run_once()
+    # Draining gate: a stopping poller must not issue a new poll at all.
+    poller.run_once()
+    assert calls == []
 
     status = control_status.read_status(layout)
     assert status["state"] == "pending"
