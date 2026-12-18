@@ -292,6 +292,33 @@ Function PanelUrl(txt)
   PanelUrl = url
 End Function
 
+' 1.2.237 (F1): the marker's panel_url is the browser boot URL and may carry
+' ?token=... .  Health probes must use the queryless loopback base so
+' /healthz is appended to '/' rather than to the token query.
+Function PanelBaseUrl(url)
+  Dim base, p, re, m
+  PanelBaseUrl = ""
+  If url = "" Then Exit Function
+  base = url
+  p = InStr(base, "#")
+  If p > 0 Then base = Left(base, p - 1)
+  p = InStr(base, "?")
+  If p > 0 Then base = Left(base, p - 1)
+  On Error Resume Next
+  Set re = CreateObject("VBScript.RegExp")
+  If re Is Nothing Then
+    On Error Goto 0
+    Exit Function
+  End If
+  re.Pattern = "^https?://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/$"
+  re.IgnoreCase = True
+  Set m = re.Execute(base)
+  On Error Goto 0
+  If m Is Nothing Then Exit Function
+  If m.Count <> 1 Then Exit Function
+  PanelBaseUrl = base
+End Function
+
 ' 1.2.5 round-11 (item 8-C): pull a named string field out of the readiness
 ' JSON written by jsonio.write_json (which is indented, hence ': "').
 Function MarkerField(txt, name)
@@ -322,8 +349,10 @@ End Function
 ' 1.2.5 round-9 (item 8-C): prove the panel really answers on the URL
 ' the marker names -- a listening socket alone is not an HTTP service.
 Function PanelAnswers(url, token)
-  Dim http, body
+  Dim http, body, baseUrl
   PanelAnswers = False
+  baseUrl = PanelBaseUrl(url)
+  If baseUrl = "" Then Exit Function
   On Error Resume Next
   Set http = CreateObject("WinHttp.WinHttpRequest.5.1")
   If Err.Number <> 0 Or http Is Nothing Then
@@ -338,7 +367,7 @@ Function PanelAnswers(url, token)
   ' 1.2.5 round-11 (item 8-C): the panel must answer /healthz AND echo the
   ' per-launch instance token from the marker -- a bare HTTP 200 from some
   ' other process on a recycled pid is not proof the agent is up.
-  http.Open "GET", url & "healthz", False
+  http.Open "GET", baseUrl & "healthz", False
   http.Send
   If Err.Number = 0 Then
     If http.Status >= 200 And http.Status < 400 Then

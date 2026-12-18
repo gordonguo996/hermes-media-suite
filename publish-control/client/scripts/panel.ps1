@@ -96,11 +96,14 @@ function Stop-StaleAgent {
   Start-Sleep -Milliseconds 700
 }
 
-function Test-PanelHealth([string]$Url, [string]$Token) {
+function Test-PanelHealth([string]$BaseUrl, [string]$Token) {
   $response = $null
   $reader = $null
   try {
-    $request = [System.Net.WebRequest]::Create($Url + 'healthz')
+    if ($BaseUrl -notmatch '^(?i)https?://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/$') {
+      return $false
+    }
+    $request = [System.Net.WebRequest]::Create($BaseUrl + 'healthz')
     $request.Method = 'GET'
     $request.Proxy = $null
     $request.Timeout = 2000
@@ -138,11 +141,12 @@ function Get-ReadyPanel {
   }
   if ($doc.ready -ne $true) { return $null }
 
-  $url = [string]$doc.panel_url
-  if ($url -notmatch '^(?i)https?://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/$') {
+  $bootUrl = [string]$doc.panel_url
+  if ($bootUrl -notmatch '^(?i)(https?://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/)(\?[^\s#]*)?(#[^\s]*)?$') {
     return $null
   }
-  $port = [int]$Matches[2]
+  $baseUrl = [string]$Matches[1]
+  $port = [int]$Matches[3]
   if ($port -lt 1 -or $port -gt 65535) { return $null }
 
   $token = [string]$doc.instance
@@ -153,9 +157,9 @@ function Get-ReadyPanel {
   if ($agentPid -le 0) { try { $agentPid = [int]$doc.pid } catch { return $null } }
   if ($agentPid -le 0) { return $null }
   if (-not (Get-Process -Id $agentPid -ErrorAction SilentlyContinue)) { return $null }
-  if (-not (Test-PanelHealth $url $token)) { return $null }
+  if (-not (Test-PanelHealth $baseUrl $token)) { return $null }
 
-  return [pscustomobject]@{ Url = $url; Token = $token; Pid = $agentPid }
+  return [pscustomobject]@{ Url = $bootUrl; BaseUrl = $baseUrl; Token = $token; Pid = $agentPid }
 }
 
 try {
@@ -198,7 +202,9 @@ try {
       exit 9
     }
     $escaped = [System.Uri]::EscapeDataString($EnvId)
-    $openUrl = $openUrl + '?env=' + $escaped + '#' + $escaped
+    $sep = '?'
+    if ($openUrl.Contains('?')) { $sep = '&' }
+    $openUrl = $openUrl + $sep + 'env=' + $escaped + '#' + $escaped
   }
 
   try {

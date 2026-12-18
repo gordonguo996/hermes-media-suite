@@ -92,6 +92,18 @@ def _valid_panel_url(url) -> bool:
     return port is not None and 0 < port <= 65535
 
 
+def _strip_url_query(url):
+    """Return a URL without query/fragment (panel boot tokens live in query)."""
+    if not url or not isinstance(url, str):
+        return None
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 def run(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="winport")
     parser.add_argument("--data")
@@ -841,6 +853,7 @@ def _run_agent(layout, logger, args) -> int:
     # to make the launcher report success.  We record an honest not-ready marker
     # and fail with a nonzero exit + a plain-language remedy.
     panel_url = None
+    panel_base_url = None
     panel_error = None
     panel_port = None
     # 1.2.5 round-11 (GPT review item 8-C): a per-launch random instance token.
@@ -872,6 +885,9 @@ def _run_agent(layout, logger, args) -> int:
                                remote_channel=remote,
                                restart_poller=_restart_for_panel)
         panel_url = info["url"]
+        panel_base_url = _strip_url_query(info.get("base_url"))
+        if not _valid_panel_url(panel_base_url):
+            panel_base_url = _strip_url_query(panel_url)
         logger.info("control panel: %s", panel_url)
     except Exception as exc:
         panel_error = f"{type(exc).__name__}: {exc}"
@@ -1039,7 +1055,7 @@ def _run_agent(layout, logger, args) -> int:
 
                 update_loop = UpdateLoop(
                     layout,
-                    health_url=panel_url.rstrip("/") + "/healthz",
+                    health_url=panel_base_url.rstrip("/") + "/healthz",
                     shutdown=_request_shutdown,
                     logger=logger,
                     runtime=runtime,

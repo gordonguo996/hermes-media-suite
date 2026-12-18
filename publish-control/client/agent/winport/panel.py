@@ -2034,6 +2034,23 @@ class PanelHandlers:
         return {"result": result, "state": self.state()}
 
 
+def _is_legacy_health_probe(parsed) -> bool:
+    """Recognise the malformed health URL emitted by 1.2.235 and 1.2.236.
+
+    Those releases appended ``/healthz`` to the token-bearing boot URL, so the
+    old supervisor requests ``/?token=<boot-token>/healthz``.  Only that exact
+    historical shape is accepted; normal ``/`` and ``/?token=<boot>`` page
+    requests keep their existing behaviour and never issue a session here.
+    """
+    if parsed.path != "/" or not parsed.query.endswith("/healthz"):
+        return False
+    prefix = parsed.query[:-len("/healthz")]
+    if not prefix.startswith("token=") or "&" in prefix:
+        return False
+    token = prefix[len("token="):]
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]+", token))
+
+
 def make_handler(handlers: PanelHandlers):
     class Handler(BaseHTTPRequestHandler):
         server_version = "ManjuPanel/1.1"
@@ -2075,6 +2092,11 @@ def make_handler(handlers: PanelHandlers):
         def _json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False, indent=2)
                        + "\n", "application/json; charset=utf-8")
+
+        def _send_health(self):
+            from .version import VERSION
+            self._json(200, {"ok": True, "app": "winport", "version": VERSION,
+                             "instance": handlers.instance_token})
 
         def do_GET(self):
             self._safe_route("GET")
@@ -2142,6 +2164,9 @@ def make_handler(handlers: PanelHandlers):
                 if not self._auth_ok():
                     self._json(403, {"error": "\u9762\u677f\u51ed\u8bc1\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u4ece\u684c\u9762\u5feb\u6377\u65b9\u5f0f\u6253\u5f00\u9762\u677f"})
                     return
+            if method == "GET" and _is_legacy_health_probe(parsed):
+                self._send_health()
+                return
             if parsed.path in ("/", "/index.html"):
                 extra = []
                 q_tok = (query.get("token") or [""])[0]
@@ -2168,9 +2193,7 @@ def make_handler(handlers: PanelHandlers):
                 # so the launcher can prove THIS live panel belongs to the
                 # agent it just started -- not a recycled pid or another
                 # process answering 200.
-                from .version import VERSION
-                self._json(200, {"ok": True, "app": "winport", "version": VERSION,
-                                 "instance": handlers.instance_token})
+                self._send_health()
             elif parsed.path == "/api/state":
                 self._json(200, handlers.state())
             elif parsed.path == "/api/support-code":
