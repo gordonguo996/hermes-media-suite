@@ -957,9 +957,18 @@ class CommandState:
             res = rec.get("result")
             if not isinstance(res, dict):
                 continue
+            bound = res.get("command_id")
+            if bound is not None and str(bound) != str(cid):
+                continue
             entry = commands.get(cid)
-            if isinstance(entry, dict) and (entry.get("posted") or entry.get("quarantined")):
+            if isinstance(entry, dict) and entry.get("posted"):
                 self._clear_unsaved(cid, files.get(cid))
+                continue
+            if isinstance(entry, dict) and entry.get("quarantined"):
+                if (self._entry_result_bound(entry, cid)
+                        and self._result_matches(entry.get("result"), res)
+                        and self.quarantine_has_proof(cid, result=res)):
+                    self._clear_unsaved(cid, files.get(cid))
                 continue
             entry = dict(entry) if isinstance(entry, dict) else {}
             if rec.get("kind") and not entry.get("kind"):
@@ -1113,33 +1122,125 @@ class CommandState:
                 self._write(data)
         self._clear_unsaved(cid)
 
-    def mark_quarantined(self, command_id, reason):
+    @staticmethod
+    def _entry_result_bound(entry, command_id):
+        result = entry.get("result") if isinstance(entry, dict) else None
+        if not isinstance(result, dict):
+            return False
+        bound = result.get("command_id")
+        return bound is not None and str(bound) == str(command_id)
+
+    @staticmethod
+    def _result_matches(left, right):
+        return isinstance(left, dict) and isinstance(right, dict) and left == right
+
+    def _quarantine_file_has_result(self, command_id, result=None):
         cid = str(command_id)
-        with self._lock:
-            data = self._read()
-            self._absorb_unsaved_locked(data)
-            entry = data["commands"].get(cid)
-            if entry is None:
-                return None
-            now = time.time()
-            snapshot = dict(entry)
-            snapshot["quarantined"] = True
-            snapshot["quarantined_at"] = now
-            snapshot["quarantine_reason"] = str(reason or "")
-            dead_dir = self.path.parent / "agentpoll-quarantine"
+        dead_dir = self.path.parent / "agentpoll-quarantine"
+        try:
+            paths = sorted(dead_dir.glob("*.json"), reverse=True)
+        except OSError:
+            return False
+        for fp in paths:
             try:
-                dead_dir.mkdir(parents=True, exist_ok=True)
-                safe_cid = re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:80] or "cmd"
-                _write_json_atomic(
-                    dead_dir / f"{int(now * 1000)}-{safe_cid}.json",
-                    {"command_id": cid, **snapshot},
-                )
-            except OSError as exc:
-                LOG.warning("could not persist quarantined command %s: %s", cid, exc)
-                return None
-            entry.update(snapshot)
-            self._write(data)
-            return snapshot
+                record = json.loads(fp.read_text(encoding="utf-8") or "{}")
+            except (OSError, ValueError):
+                continue
+            if (isinstance(record, dict)
+                    and str(record.get("command_id") or "") == cid
+                    and record.get("quarantined")
+                    and self._entry_result_bound(record, cid)):
+                if result is None or self._result_matches(record.get("result"), result):
+                    return True
+        return False
+
+    def quarantine_has_proof(self, command_id, entry=None, result=None):
+        if result is None and isinstance(entry, dict):
+            result = entry.get("result")
+        return self._quarantine_file_has_result(str(command_id), result=result)
+
+    def mark_quarantined(self, command_id, reason, result=None):
+        """Persist a permanently rejected result outside the pending queue.
+
+        The snapshot must contain the actual result bound to ``command_id``.
+        A stale ``running`` entry without a result is not quarantine proof.
+        Returns the snapshot only after the quarantine file and main state are
+        both written. Callers must keep any unsaved copy on None or exception;
+        this method never clears unsaved state itself.
+        """
+        cid = str(command_id)
+        try:
+            with self._lock:
+                data = self._read()
+                entry = data["commands"].get(cid)
+                if not isinstance(entry, dict):
+                    LOG.warning("cannot quarantine %s: no command entry in state", cid)
+                    return None
+                unsaved_items, _files = self._collect_unsaved()
+                unsaved = unsaved_items.get(cid)
+                actual = None
+                if isinstance(result, dict):
+                    actual = result
+                elif isinstance(unsaved, dict) and isinstance(unsaved.get("result"), dict):
+                    actual = unsaved["result"]
+                elif isinstance(entry.get("result"), dict):
+                    actual = entry["result"]
+                if not isinstance(actual, dict):
+                    LOG.warning(
+                        "cannot quarantine %s: no actual result bound to command",
+                        cid,
+                    )
+                    return None
+                bound = actual.get("command_id")
+                if bound is not None and str(bound) != cid:
+                    LOG.warning(
+                        "cannot quarantine %s: result belongs to %s", cid, bound,
+                    )
+                    return None
+                actual_copy = dict(actual)
+                actual_copy.setdefault("command_id", cid)
+                now = time.time()
+                snapshot = dict(entry)
+                kind = entry.get("kind") or (unsaved or {}).get("kind")
+                if kind and not snapshot.get("kind"):
+                    snapshot["kind"] = kind
+                snapshot.update({
+                    "command_id": cid,
+                    "status": actual_copy.get("status")
+                    or ("done" if actual_copy.get("ok") else "failed"),
+                    "result": actual_copy,
+                    "updated": now,
+                    "posted": False,
+                    "quarantined": True,
+                    "quarantined_at": now,
+                    "quarantine_reason": str(reason or ""),
+                })
+                dead_dir = self.path.parent / "agentpoll-quarantine"
+                try:
+                    dead_dir.mkdir(parents=True, exist_ok=True)
+                    safe_cid = re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:80] or "cmd"
+                    _write_json_atomic(
+                        dead_dir / f"{int(now * 1000)}-{safe_cid}.json",
+                        snapshot,
+                    )
+                except OSError as exc:
+                    LOG.warning(
+                        "could not persist quarantined command %s: %s", cid, exc,
+                    )
+                    return None
+                entry.update(snapshot)
+                try:
+                    self._write(data)
+                except (OSError, RuntimeError) as exc:
+                    LOG.warning(
+                        "could not update main state for quarantined command %s: %s",
+                        cid, exc,
+                    )
+                    return None
+                return snapshot
+        except (OSError, RuntimeError) as exc:
+            LOG.warning("could not lock state to quarantine %s: %s", cid, exc)
+            return None
 
     def pending(self):
         with self._lock:
@@ -1565,8 +1666,43 @@ class AgentPoller:
                     state.clear_unsaved(command_id)
                     return True
                 if existing.get("quarantined"):
-                    state.clear_unsaved(command_id)
+                    if (state._entry_result_bound(existing, command_id)
+                            and state._result_matches(existing.get("result"), result)
+                            and state.quarantine_has_proof(command_id, result=result)):
+                        state.clear_unsaved(command_id)
+                    else:
+                        try:
+                            repaired = state.mark_quarantined(
+                                command_id,
+                                existing.get("quarantine_reason")
+                                or "repairing quarantine without result",
+                                result=result,
+                            )
+                        except (RuntimeError, OSError) as qexc:
+                            repaired = None
+                            self.log.warning(
+                                "quarantine repair failed for %s: %s",
+                                command_id, qexc,
+                            )
+                        if repaired is not None:
+                            state.clear_unsaved(command_id)
                     return False
+            if state.quarantine_has_proof(command_id, result=result):
+                try:
+                    repaired = state.mark_quarantined(
+                        command_id,
+                        (existing or {}).get("quarantine_reason")
+                        or "repairing quarantine record",
+                        result=result,
+                    )
+                except (RuntimeError, OSError) as qexc:
+                    repaired = None
+                    self.log.warning(
+                        "quarantine repair failed for %s: %s", command_id, qexc,
+                    )
+                if repaired is not None:
+                    state.clear_unsaved(command_id)
+                return False
             try:
                 post_result(self.config, command, result)
                 try:
@@ -1581,12 +1717,26 @@ class AgentPoller:
                     "result %s permanently rejected by control plane; quarantining: %s",
                     command_id, exc,
                 )
+                # mark_quarantined returns non-None only after the quarantine
+                # proof is durable. None or an exception means the unsaved
+                # copy is still the only evidence: never clear it.
                 try:
-                    state.mark_quarantined(command_id, exc)
+                    quarantined = state.mark_quarantined(
+                        command_id, exc, result=result,
+                    )
                 except (RuntimeError, OSError) as qexc:
-                    self.log.warning("mark_quarantined failed for %s: %s", command_id, qexc)
+                    self.log.warning(
+                        "mark_quarantined failed for %s; keeping unsaved result: %s",
+                        command_id, qexc,
+                    )
                 else:
-                    state.clear_unsaved(command_id)
+                    if quarantined is not None:
+                        state.clear_unsaved(command_id)
+                    else:
+                        self.log.warning(
+                            "mark_quarantined did not persist %s; keeping unsaved result",
+                            command_id,
+                        )
                 self._note_error("result_rejected", exc)
                 return False
 
@@ -1595,23 +1745,66 @@ class AgentPoller:
             return
         try:
             state = _state_for(self.config)
-            unabsorbed = state.absorb_unsaved()
             try:
                 pending_items = list(state.pending())
             except (RuntimeError, OSError) as exc:
                 self.log.warning("could not read pending state: %s", exc)
                 pending_items = []
-            seen = {cid for cid, _ in pending_items}
-            for cid, entry in unabsorbed:
-                if cid not in seen:
-                    pending_items.append((cid, entry))
+            merged = {}
+            for cid, entry in pending_items:
+                if isinstance(entry, dict) and isinstance(entry.get("result"), dict):
+                    merged[str(cid)] = dict(entry)
+            unsaved_items, _unsaved_files = state._collect_unsaved()
+            for cid, record in unsaved_items.items():
+                result = record.get("result") if isinstance(record, dict) else None
+                if not isinstance(result, dict):
+                    continue
+                entry = dict(merged.get(str(cid)) or {})
+                if record.get("kind") and not entry.get("kind"):
+                    entry["kind"] = record["kind"]
+                entry["result"] = result
+                merged[str(cid)] = entry
+            pending_items = list(merged.items())
             for command_id, entry in pending_items:
                 command = {
                     "command_id": command_id,
                     "kind": entry.get("kind"),
                 }
                 try:
-                    post_result(self.config, command, entry.get("result") or {})
+                    existing = state.get(command_id)
+                except (RuntimeError, OSError):
+                    existing = None
+                if isinstance(existing, dict):
+                    if existing.get("posted"):
+                        state.clear_unsaved(command_id)
+                        continue
+                    actual_result = entry.get("result")
+                    file_proof = state.quarantine_has_proof(
+                        command_id, result=actual_result)
+                    if existing.get("quarantined") or file_proof:
+                        reason = (existing.get("quarantine_reason")
+                                  or "quarantining rejected result")
+                        if (existing.get("quarantined") and file_proof
+                                and state._entry_result_bound(existing, command_id)
+                                and state._result_matches(
+                                    existing.get("result"), actual_result)):
+                            state.clear_unsaved(command_id)
+                            continue
+                        try:
+                            repaired = state.mark_quarantined(
+                                command_id, reason, result=actual_result,
+                            )
+                        except (RuntimeError, OSError) as exc:
+                            repaired = None
+                            self.log.warning(
+                                "quarantine repair failed for %s; keeping unsaved result: %s",
+                                command_id, exc,
+                            )
+                        if repaired is not None:
+                            state.clear_unsaved(command_id)
+                        continue
+                try:
+                    post_result(self.config, command, entry.get("result"))
                     try:
                         state.mark_posted(command_id)
                     except (RuntimeError, OSError) as exc:
@@ -1623,12 +1816,25 @@ class AgentPoller:
                         "pending result %s permanently rejected; quarantining: %s",
                         command_id, exc,
                     )
+                    # Keep the unsaved result unless quarantine persistence is
+                    # explicitly confirmed by a non-None return.
                     try:
-                        state.mark_quarantined(command_id, exc)
+                        quarantined = state.mark_quarantined(
+                            command_id, exc, result=entry.get("result"),
+                        )
                     except (RuntimeError, OSError) as qexc:
-                        self.log.warning("mark_quarantined failed for %s: %s", command_id, qexc)
+                        self.log.warning(
+                            "mark_quarantined failed for %s; keeping unsaved result: %s",
+                            command_id, qexc,
+                        )
                     else:
-                        state.clear_unsaved(command_id)
+                        if quarantined is not None:
+                            state.clear_unsaved(command_id)
+                        else:
+                            self.log.warning(
+                                "mark_quarantined did not persist %s; keeping unsaved result",
+                                command_id,
+                            )
                     self._note_error("result_rejected", exc)
                 except AuthError as exc:
                     self.log.warning("pending result %s auth error: %s", command_id, exc)

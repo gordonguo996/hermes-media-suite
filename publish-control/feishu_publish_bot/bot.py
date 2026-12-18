@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import uuid, queue
 import io, ntpath, tempfile, threading, json, re, sys, time, hashlib, urllib.parse
+import copy, contextvars
 
 import receipt_issue
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2554,12 +2555,147 @@ def fix_title_draft(text, limit=30):
     return _TITLE_DRAFT_RE.sub(_sub, str(text or ""))
 
 
+REPLY_SEND_TIMEOUT_SECONDS = float(
+    os.environ.get("REPLY_SEND_TIMEOUT_SECONDS") or 30.0)
+_REPLY_DEADLINE = contextvars.ContextVar("reply_deadline", default=None)
+_REPLY_SINGLE_ATTEMPT = contextvars.ContextVar(
+    "reply_single_attempt", default=False)
+
+
+class ReplyDeadlineExceeded(TimeoutError):
+    pass
+
+
+class ReplyBudgetUnenforceable(ReplyDeadlineExceeded):
+    """The send cannot be bounded by the shared deadline."""
+
+    reconcile_reason = "send_budget_unenforceable"
+
+
+class ReplyNotAttempted(Exception):
+    """The message request was definitely not sent."""
+
+
+class ReplyAuthFailedBeforeSend(ReplyNotAttempted):
+    """Authentication failed before any message request was issued."""
+
+
+def reply_with_deadline(chat_id, text, *, message_id=None, deadline=None,
+                        single_attempt=False):
+    """Run reply() under one absolute deadline.
+
+    Outbox delivery passes single_attempt=True so an unknown message outcome
+    can never trigger a second automatic request; other callers keep the
+    existing bounded-retry behaviour.
+    """
+    token = _REPLY_DEADLINE.set(deadline)
+    single_token = _REPLY_SINGLE_ATTEMPT.set(bool(single_attempt))
+    try:
+        return reply(chat_id, text, message_id=message_id)
+    finally:
+        _REPLY_DEADLINE.reset(token)
+        _REPLY_SINGLE_ATTEMPT.reset(single_token)
+
+
+def _reply_client_config(client_obj):
+    config = getattr(client_obj, "_config", None)
+    if config is None:
+        config = getattr(client_obj, "config", None)
+    return config
+
+
+def _reply_bounded_config(config, timeout):
+    """Copy an SDK config with a hard timeout and all internal retries off."""
+    bounded = copy.copy(config)
+    effective_timeout = float(timeout)
+    current_timeout = getattr(bounded, "timeout", None)
+    if current_timeout is not None:
+        try:
+            effective_timeout = min(effective_timeout, float(current_timeout))
+        except (TypeError, ValueError):
+            pass
+    bounded.timeout = effective_timeout
+    for attr in ("max_retries", "retry_count", "retry_times", "retries"):
+        if hasattr(bounded, attr):
+            setattr(bounded, attr, 0)
+    return bounded
+
+
+def _reply_step_timeout(deadline, step):
+    remaining = float(deadline) - time.time()
+    if remaining <= REPLY_SEND_TIMEOUT_SECONDS:
+        raise ReplyDeadlineExceeded(
+            "Feishu reply %s budget insufficient (remaining=%.3fs)"
+            % (step, remaining))
+    return min(REPLY_SEND_TIMEOUT_SECONDS, remaining)
+
+
+def _reply_send_bounded(client_obj, req, deadline):
+    """Send one message with every HTTP step sharing the absolute deadline.
+
+    SDK message.create() verifies auth/token and then sends the message using
+    independent 30s timeouts.  Here each HTTP step re-checks the remaining
+    budget and gets a freshly bounded config, and the message request bypasses
+    verify() so the SDK cannot issue an extra token request outside the budget.
+    """
+    if lark is None:
+        raise ReplyBudgetUnenforceable("lark_oapi is not installed")
+    config = _reply_client_config(client_obj)
+    if config is None:
+        raise ReplyBudgetUnenforceable("Feishu client config is unavailable")
+    try:
+        from lark_oapi.api.im.v1.model.create_message_response import (
+            CreateMessageResponse,
+        )
+        from lark_oapi.core.const import UTF_8
+        from lark_oapi.core.enum import AccessTokenType, AppType
+        from lark_oapi.core.http import Transport
+        from lark_oapi.core.json import JSON
+        from lark_oapi.core.model import RequestOption
+        from lark_oapi.core.token.manager import TokenManager
+    except Exception as exc:
+        raise ReplyBudgetUnenforceable(
+            "lark_oapi deadline transport unavailable: %s" % exc) from exc
+    if not getattr(config, "domain", None):
+        raise ReplyBudgetUnenforceable("Feishu client domain is unavailable")
+    if getattr(config, "app_type", AppType.SELF) != AppType.SELF:
+        raise ReplyBudgetUnenforceable("Feishu app_type is not SELF")
+    if getattr(config, "enable_set_token", False):
+        raise ReplyBudgetUnenforceable("Feishu set-token mode is not bounded here")
+    if not getattr(config, "app_id", None):
+        raise ReplyBudgetUnenforceable("Feishu client app_id is unavailable")
+    token_timeout = _reply_step_timeout(deadline, "token refresh")
+    token_config = _reply_bounded_config(config, token_timeout)
+    try:
+        token = TokenManager.get_self_tenant_token(token_config)
+    except ReplyDeadlineExceeded:
+        raise
+    except Exception as exc:
+        raise ReplyAuthFailedBeforeSend(
+            "Feishu token refresh failed before message send: %s" % exc
+        ) from exc
+    message_timeout = _reply_step_timeout(deadline, "message send")
+    message_config = _reply_bounded_config(config, message_timeout)
+    req.token_types = {AccessTokenType.TENANT}
+    option = RequestOption()
+    option.tenant_access_token = token
+    option.headers["Content-Type"] = "application/json; charset=utf-8"
+    raw = Transport.execute(message_config, req, option)
+    response = JSON.unmarshal(str(raw.content, UTF_8), CreateMessageResponse)
+    response.raw = raw
+    return response
+
+
 def reply(chat_id, text, *, message_id=None):
     text = fix_title_draft(text, TITLE_LIMIT.get(chat_id, 30))
     _hist_add(chat_id, "客服", text)
+    single_attempt = _REPLY_SINGLE_ATTEMPT.get()
     if client is None:
         print(f"[reply-skipped] {chat_id}: {text}", flush=True)
+        if single_attempt:
+            raise ReplyNotAttempted("Feishu client is unavailable")
         return None
+    deadline = _REPLY_DEADLINE.get()
     builder = CreateMessageRequestBody.builder() \
         .receive_id(chat_id).msg_type("text") \
         .content(json.dumps({"text": text}, ensure_ascii=False))
@@ -2568,13 +2704,40 @@ def reply(chat_id, text, *, message_id=None):
     body = builder.build()
     req = CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
     last = None
-    for attempt in range(3):
+    max_attempts = 1 if single_attempt else 3
+    for attempt in range(max_attempts):
+        attempt_timeout = REPLY_SEND_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = float(deadline) - time.time()
+            if remaining <= attempt_timeout:
+                raise ReplyDeadlineExceeded(
+                    "Feishu reply deadline reached before attempt %d "
+                    "(remaining=%.3fs)" % (attempt + 1, remaining))
+            attempt_timeout = min(attempt_timeout, remaining)
         try:
-            r = client.im.v1.message.create(req)
+            if deadline is not None:
+                r = _reply_send_bounded(client, req, deadline)
+            else:
+                r = client.im.v1.message.create(req)
+        except ReplyDeadlineExceeded:
+            raise
         except Exception as exc:  # network reset on the SG -> Feishu link
             last = exc
+            if single_attempt:
+                print(
+                    f"[reply-no-retry] {attempt + 1} {type(exc).__name__}: {exc}",
+                    flush=True)
+                raise
             print(f"[reply-retry] {attempt + 1} {type(exc).__name__}: {exc}", flush=True)
-            time.sleep(0.8 * (attempt + 1))
+            backoff = 0.8 * (attempt + 1)
+            if deadline is not None:
+                remaining_after_backoff = float(deadline) - (time.time() + backoff)
+                if remaining_after_backoff <= attempt_timeout:
+                    raise ReplyDeadlineExceeded(
+                        "Feishu reply retry budget exhausted after attempt %d "
+                        "(remaining=%.3fs)" % (attempt + 1, remaining_after_backoff)
+                    ) from exc
+            time.sleep(backoff)
             continue
         if not r.success():
             raise RuntimeError("Feishu rejected message: %s" % r.code)
@@ -5357,14 +5520,26 @@ def _dispatch_mt_item(chat_id, state, item, expected_queue_token=None):
     """Atomically claim one item, enqueue outside lock, then persist dispatched."""
     batch_id = state.get("batch_id")
     item_idx = item.get("index")
+    if str(state.get("status") or "") == "editing" or state.get("edit_token"):
+        raise MTBindingError("批次正在改期（editing），禁止下发")
+    if str(item.get("status") or "") == "editing" or item.get("edit_token"):
+        raise MTBindingError("条目正在改期（editing），禁止下发")
     _mt_validate_dispatch_binding(chat_id, item)
     with MT_BATCH_LOCK:
         current = load_mt_batch(batch_id) if batch_id else None
         live_state = current or state
         if _mt_is_cancelled(live_state) or state.get("cancel_requested") or chat_id in MT_CANCEL_SIGNALS:
             raise MTBindingError("batch cancelled; no dispatch")
+        if str(live_state.get("status") or "") == "editing" or live_state.get("edit_token"):
+            raise MTBindingError("批次正在改期（editing），禁止下发")
         current_item = next((i for i in (current.get("items") or [])
                              if i.get("index") == item_idx), None) if current else None
+        if current_item is not None and (
+                str(current_item.get("status") or "") == "editing"
+                or current_item.get("edit_token")):
+            raise MTBindingError("持久化条目正在改期（editing），禁止下发")
+        if str(item.get("status") or "") == "editing" or item.get("edit_token"):
+            raise MTBindingError("条目正在改期（editing），禁止下发")
         if current_item is not None:
             disk_status = str(current_item.get("status") or "")
             if current_item.get("command_id"):
@@ -5507,7 +5682,7 @@ def _dispatch_mt_item(chat_id, state, item, expected_queue_token=None):
 
 _IN_FLIGHT_ITEM_STATUSES = frozenset({
     "dispatching", "dispatched", "publishing", "unknown",
-    "needs_reconcile", "running", "queued"
+    "needs_reconcile", "running", "queued", "editing"
 })
 
 import concurrent.futures as _cf
@@ -5520,7 +5695,7 @@ _SCHED_ACTIVE_LOCK = threading.Lock()
 _SCHED_ACTIVE_TOTAL = 0
 _SCHED_ACTIVE_BY_CUSTOMER = {}
 _SCHED_RUNNING_ITEMS = set()
-_SCHED_METRICS = {"skipped_late": 0, "saturated": 0}
+_SCHED_METRICS = {"skipped_late": 0, "saturated": 0, "needs_reconcile": 0}
 
 
 def _sched_try_acquire(cid):
@@ -5558,6 +5733,315 @@ def _safe_sched_reply(chat_id, text):
         print("[sched] notify reply failed: %s" % exc, flush=True)
 
 
+_SCHED_OUTBOX_INFLIGHT = set()
+_SCHED_COUNTED_EVENTS = set()
+SCHED_OUTBOX_DEDUP_WINDOW_SECONDS = 3600.0
+
+
+def _sched_reply_confirmed(response):
+    """Only an explicit success response from reply() is a durable sent ack."""
+    if response is None or response is False:
+        return False
+    success = getattr(response, "success", None)
+    if callable(success):
+        try:
+            return bool(success())
+        except Exception:
+            return False
+    return bool(response)
+
+
+def _sched_outbox_first_attempt_at(event):
+    if not isinstance(event, dict):
+        return None
+    values = []
+    first = event.get("first_attempt_at")
+    if first is not None:
+        try:
+            values.append(float(first))
+        except (TypeError, ValueError):
+            pass
+    times = event.get("attempt_times")
+    if isinstance(times, (list, tuple)):
+        for value in times:
+            try:
+                values.append(float(value))
+            except (TypeError, ValueError):
+                continue
+    return min(values) if values else None
+
+
+def _sched_outbox_attempted(event):
+    if not isinstance(event, dict):
+        return False
+    if str(event.get("status") or "") in ("sending", "unknown"):
+        return True
+    if _sched_outbox_first_attempt_at(event) is not None:
+        return True
+    try:
+        return int(event.get("attempts") or 0) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _sched_outbox_reconcile_reason(event, now):
+    """Why a previously attempted event must be reconciled, never resent.
+
+    Requests connect/read timeouts are not an end-to-end delivery deadline, so
+    a prior attempt whose acknowledgement was never persisted has an unknown
+    outcome.  Reconciliation is the only safe next step.
+    """
+    if not _sched_outbox_attempted(event):
+        return None
+    first = _sched_outbox_first_attempt_at(event)
+    if (first is not None
+            and float(now) >= first + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS):
+        return "dedup_window_expired"
+    return "previous_attempt_unknown"
+
+
+def _sched_outbox_deadline_reason(event, now, exc):
+    if not isinstance(exc, ReplyDeadlineExceeded):
+        return None
+    explicit = getattr(exc, "reconcile_reason", None)
+    if explicit:
+        return explicit
+    first = _sched_outbox_first_attempt_at(event)
+    if first is None:
+        return "send_deadline_exceeded"
+    deadline = first + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS
+    if float(now) >= deadline:
+        return "dedup_window_expired"
+    if deadline - float(now) <= REPLY_SEND_TIMEOUT_SECONDS:
+        return "send_budget_insufficient"
+    return "send_deadline_exceeded"
+
+
+def _sched_outbox_send_error_reason(event, now, exc):
+    reason = _sched_outbox_deadline_reason(event, now, exc)
+    if reason:
+        return reason
+    if isinstance(exc, ReplyAuthFailedBeforeSend):
+        return "auth_failed_before_send"
+    if isinstance(exc, ReplyNotAttempted):
+        return None
+    return "send_outcome_unknown"
+
+
+def _sched_outbox_mark_reconcile(event, now, reason):
+    if not isinstance(event, dict) or event.get("status") == "needs_reconcile":
+        return False
+    event["status"] = "needs_reconcile"
+    event["needs_reconcile_at"] = float(now)
+    event["reconcile_reason"] = str(reason)
+    return True
+
+
+def _sched_outbox_report_reconcile(batch_id, event_id, event, reason):
+    with _SCHED_ACTIVE_LOCK:
+        _SCHED_METRICS["needs_reconcile"] = int(
+            _SCHED_METRICS.get("needs_reconcile") or 0) + 1
+    print("[sched] outbox needs_reconcile batch=%s event=%s attempts=%s "
+          "first_attempt_at=%s reason=%s" % (
+              batch_id, event_id, (event or {}).get("attempts"),
+              (event or {}).get("first_attempt_at"), reason), flush=True)
+
+
+def _sched_outbox_event_id(batch_id, item_index, kind):
+    raw = "%s|%s|%s" % (batch_id, int(item_index or 0), kind)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _sched_outbox_add(state, *, kind, item, chat_id, text, now=None):
+    """Persist a terminal scheduler event together with its pending notice."""
+    batch_id = str(state.get("batch_id") or "")
+    item_index = int((item or {}).get("index") or 0)
+    event_id = _sched_outbox_event_id(batch_id, item_index, kind)
+    outbox = state.setdefault("sched_outbox", {})
+    if event_id not in outbox:
+        created_at = time.time() if now is None else now
+        outbox[event_id] = {
+            "event_id": event_id,
+            "kind": str(kind),
+            "batch_id": batch_id,
+            "item_index": item_index,
+            "customer_id": str(state.get("customer_id") or ""),
+            "chat_id": str(chat_id or state.get("chat_id") or ""),
+            "text": str(text),
+            "status": "pending",
+            "attempts": 0,
+            "attempt_times": [],
+            "created_at": created_at,
+            "first_attempt_at": None,
+            "last_attempt_at": None,
+            "sent_at": None,
+        }
+    return event_id
+
+
+def _sched_outbox_refs(state):
+    outbox = state.get("sched_outbox") if isinstance(state, dict) else None
+    if not isinstance(outbox, dict):
+        return []
+    batch_id = str(state.get("batch_id") or "")
+    refs = []
+    for event_id, event in outbox.items():
+        if not isinstance(event, dict):
+            continue
+        refs.append((batch_id, str(event_id), str(event.get("kind") or ""),
+                     str(event.get("status") or "")))
+    return refs
+
+
+def _sched_outbox_reconcile_count(events):
+    skipped = {
+        (batch_id, event_id)
+        for batch_id, event_id, kind in events
+        if kind == "skipped_late"
+    }
+    if not skipped:
+        return
+    with _SCHED_ACTIVE_LOCK:
+        new_ids = skipped - _SCHED_COUNTED_EVENTS
+        if new_ids:
+            _SCHED_METRICS["skipped_late"] += len(new_ids)
+            _SCHED_COUNTED_EVENTS.update(new_ids)
+        if _SCHED_METRICS["skipped_late"] < len(skipped):
+            _SCHED_METRICS["skipped_late"] = len(skipped)
+
+
+def _sched_outbox_deliver(batch_id, event_id):
+    key = (batch_id, event_id)
+    with _SCHED_ACTIVE_LOCK:
+        if key in _SCHED_OUTBOX_INFLIGHT:
+            return False
+        _SCHED_OUTBOX_INFLIGHT.add(key)
+    try:
+        with MT_BATCH_LOCK:
+            state = load_mt_batch(batch_id)
+            if not isinstance(state, dict):
+                return False
+            outbox = state.get("sched_outbox")
+            event = outbox.get(event_id) if isinstance(outbox, dict) else None
+            if (not isinstance(event, dict)
+                    or event.get("status") in ("sent", "needs_reconcile")):
+                return False
+            attempt_now = time.time()
+            reason = _sched_outbox_reconcile_reason(event, attempt_now)
+            if reason:
+                if _sched_outbox_mark_reconcile(event, attempt_now, reason):
+                    try:
+                        save_mt_batch(state)
+                    except MTBindingError:
+                        return False
+                    _sched_outbox_report_reconcile(
+                        batch_id, event_id, event, reason)
+                return False
+            event["status"] = "sending"
+            attempt_no = int(event.get("attempts") or 0) + 1
+            attempt_token = uuid.uuid4().hex
+            event["attempts"] = attempt_no
+            event["attempt_token"] = attempt_token
+            attempt_times = event.get("attempt_times")
+            if not isinstance(attempt_times, list):
+                attempt_times = []
+            attempt_times.append(attempt_now)
+            event["attempt_times"] = attempt_times
+            if not event.get("first_attempt_at"):
+                event["first_attempt_at"] = attempt_now
+            event["last_attempt_at"] = attempt_now
+            first_attempt_at = _sched_outbox_first_attempt_at(event)
+            deadline = first_attempt_at + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS
+            try:
+                save_mt_batch(state)
+            except MTBindingError:
+                return False
+            chat_id = str(event.get("chat_id") or "")
+            text = str(event.get("text") or "")
+        try:
+            response = reply_with_deadline(
+                chat_id, text, message_id=event_id, deadline=deadline,
+                single_attempt=True)
+            if not _sched_reply_confirmed(response):
+                raise RuntimeError("Feishu acknowledgement missing")
+        except Exception as exc:
+            print("[sched] outbox notify failed batch=%s event=%s: %s" % (
+                batch_id, event_id, exc), flush=True)
+            reconcile = None
+            with MT_BATCH_LOCK:
+                live = load_mt_batch(batch_id)
+                if isinstance(live, dict):
+                    live_event = (live.get("sched_outbox") or {}).get(event_id)
+                    if (isinstance(live_event, dict)
+                            and live_event.get("status") not in ("sent", "needs_reconcile")):
+                        now = time.time()
+                        reason = _sched_outbox_send_error_reason(
+                            live_event, now, exc)
+                        if reason and _sched_outbox_mark_reconcile(
+                                live_event, now, reason):
+                            reconcile = (live_event, reason)
+                        else:
+                            live_event["status"] = "sending"
+                            live_event["last_error"] = type(exc).__name__
+                        try:
+                            save_mt_batch(live)
+                        except MTBindingError:
+                            reconcile = None
+            if reconcile:
+                _sched_outbox_report_reconcile(
+                    batch_id, event_id, reconcile[0], reconcile[1])
+            return False
+        with MT_BATCH_LOCK:
+            live = load_mt_batch(batch_id)
+            if isinstance(live, dict):
+                live_event = (live.get("sched_outbox") or {}).get(event_id)
+                if isinstance(live_event, dict):
+                    now = time.time()
+                    same_attempt = (
+                        int(live_event.get("attempts") or 0) == attempt_no
+                        and str(live_event.get("attempt_token") or "") == attempt_token)
+                    if live_event.get("status") != "sent" and same_attempt:
+                        live_event["status"] = "sent"
+                        live_event["sent_at"] = now
+                        live_event.pop("last_error", None)
+                        live_event.pop("reconcile_reason", None)
+                        live_event.pop("needs_reconcile_at", None)
+                    try:
+                        save_mt_batch(live)
+                    except MTBindingError:
+                        return False
+        return True
+    finally:
+        with _SCHED_ACTIVE_LOCK:
+            _SCHED_OUTBOX_INFLIGHT.discard(key)
+
+
+def _sched_outbox_process(events, pending, *, async_mode):
+    unique_events = []
+    seen = set()
+    for batch_id, event_id, kind in events:
+        key = (batch_id, event_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_events.append((batch_id, event_id, kind))
+    _sched_outbox_reconcile_count(unique_events)
+    pending_seen = set()
+    for batch_id, event_id in pending:
+        key = (batch_id, event_id)
+        if key in pending_seen:
+            continue
+        pending_seen.add(key)
+        if async_mode:
+            try:
+                _SCHED_NOTIFY_POOL.submit(_sched_outbox_deliver, batch_id, event_id)
+            except Exception as exc:
+                print("[sched] outbox notify submit failed batch=%s event=%s: %s" % (
+                    batch_id, event_id, exc), flush=True)
+        else:
+            _sched_outbox_deliver(batch_id, event_id)
+
+
 def _dispatch_due_batches(*, async_mode=False):
     """Dispatch at most one item per batch/device, with one attempt and no retry."""
     try:
@@ -5568,6 +6052,8 @@ def _dispatch_due_batches(*, async_mode=False):
     candidates = []
     loaded_states = []
     pending_replies = []
+    outbox_events = []
+    outbox_pending = []
     with MT_BATCH_LOCK:
         for name in names:
             if not name.endswith(".json") or name.startswith("latest_"):
@@ -5584,12 +6070,50 @@ def _dispatch_due_batches(*, async_mode=False):
             cid_str = str(state.get("customer_id") or "")
             bdev_str = str(state.get("device_id") or "")
             in_flight = False
+            editing_present = False
             reverted_stale_q = False
             scan_now = time.time()
+            outbox_state = (state.get("sched_outbox")
+                            if isinstance(state.get("sched_outbox"), dict) else {})
+            reconciled = []
+            for _bid, _eid, _kind, _status in _sched_outbox_refs(state):
+                outbox_events.append((_bid, _eid, _kind))
+                if _status in ("sent", "needs_reconcile"):
+                    continue
+                with _SCHED_ACTIVE_LOCK:
+                    if (_bid, _eid) in _SCHED_OUTBOX_INFLIGHT:
+                        continue
+                _event = outbox_state.get(_eid)
+                _reason = (_sched_outbox_reconcile_reason(_event, scan_now)
+                           if isinstance(_event, dict) else None)
+                if _reason:
+                    if _sched_outbox_mark_reconcile(_event, scan_now, _reason):
+                        reconciled.append((_bid, _eid, _event, _reason))
+                    continue
+                outbox_pending.append((_bid, _eid))
+            if reconciled:
+                try:
+                    save_mt_batch(state)
+                except MTBindingError:
+                    print("[sched] outbox reconcile save failed batch=%s" % (
+                        state.get("batch_id"),), flush=True)
+                for _bid, _eid, _event, _reason in reconciled:
+                    _sched_outbox_report_reconcile(_bid, _eid, _event, _reason)
+            if str(state.get("status") or "") == "editing" or state.get("edit_token"):
+                for _it in (state.get("items") or []):
+                    if isinstance(_it, dict):
+                        seen_devices.add((cid_str, str(_it.get("device_id") or bdev_str)))
+                seen_devices.add((cid_str, bdev_str))
+                continue
             for _it in (state.get("items") or []):
                 if not isinstance(_it, dict):
                     continue
                 _st = str(_it.get("status") or "")
+                if _st == "editing" or _it.get("edit_token"):
+                    editing_present = True
+                    in_flight = True
+                    seen_devices.add((cid_str, str(_it.get("device_id") or bdev_str)))
+                    continue
                 if _st == "queued" and not _it.get("command_id"):
                     _qat = float(_it.get("submitted_at") or _it.get("queued_at") or 0)
                     if _qat > 0 and (scan_now - _qat) > SCHED_MAX_WAIT_SECONDS:
@@ -5611,6 +6135,9 @@ def _dispatch_due_batches(*, async_mode=False):
                 if _st in _IN_FLIGHT_ITEM_STATUSES:
                     in_flight = True
                     seen_devices.add((cid_str, str(_it.get("device_id") or bdev_str)))
+            if editing_present:
+                seen_devices.add((cid_str, bdev_str))
+                continue
             if reverted_stale_q:
                 try:
                     save_mt_batch(state)
@@ -5646,34 +6173,45 @@ def _dispatch_due_batches(*, async_mode=False):
                                         % (int(item.get("index") or 0), detail)))
                 continue
             if now_ts - due > 600:
+                text = ("排期已过，第 %d 条没有发出；本批已停止，请重新发「发布」。"
+                        % int(item.get("index") or 0))
                 item["status"] = "expired"
                 item["error"] = "错过排期窗口（超过计划时间 10 分钟）"
                 _mt_pause_remaining_locked(
                     state, "前一条错过排期窗口，已停止本批剩余发布", exclude=item)
                 state["status"] = "expired"
-                save_mt_batch(state)
-                pending_replies.append((chat_id, "排期已过，第 %d 条没有发出；本批已停止，请重新发「发布」。"
-                                        % int(item.get("index") or 0)))
+                event_id = _sched_outbox_add(
+                    state, kind="missed_window", item=item, chat_id=chat_id,
+                    text=text, now=now_ts)
+                try:
+                    save_mt_batch(state)
+                except MTBindingError:
+                    continue
+                outbox_events.append((state.get("batch_id"), event_id, "missed_window"))
+                outbox_pending.append((state.get("batch_id"), event_id))
                 continue
             if due - now_ts > SCHEDULE_DISPATCH_LEAD:
                 continue
             _existing_wstart = item.get("wait_started_at")
             if _existing_wstart is not None and (now_ts - float(_existing_wstart)) > SCHED_MAX_WAIT_SECONDS:
+                text = "排队超过 120 秒未发出，本条已跳过"
                 item["status"] = "expired"
-                item["error"] = "排队超过 120 秒未发出，本条已跳过"
+                item["error"] = text
                 item.pop("queued_at", None)
                 item.pop("submitted_at", None)
                 item.pop("queue_token", None)
                 item.pop("wait_started_at", None)
                 if not any(isinstance(x, dict) and x.get("status") in ("pending", "scheduled", "queued", "dispatching", "dispatched", "running") for x in (state.get("items") or [])):
                     state["status"] = "expired"
+                event_id = _sched_outbox_add(
+                    state, kind="skipped_late", item=item, chat_id=chat_id,
+                    text=text, now=now_ts)
                 try:
                     save_mt_batch(state)
                 except MTBindingError:
                     continue
-                with _SCHED_ACTIVE_LOCK:
-                    _SCHED_METRICS["skipped_late"] += 1
-                pending_replies.append((chat_id, "排队超过 120 秒未发出，本条已跳过"))
+                outbox_events.append((state.get("batch_id"), event_id, "skipped_late"))
+                outbox_pending.append((state.get("batch_id"), event_id))
                 continue
             if _existing_wstart is None:
                 item["wait_started_at"] = now_ts
@@ -5693,6 +6231,7 @@ def _dispatch_due_batches(*, async_mode=False):
                                json.loads(json.dumps(item)),
                                str(state.get("customer_id") or ""),
                                now_ts))
+    _sched_outbox_process(outbox_events, outbox_pending, async_mode=async_mode)
     if pending_replies:
         if async_mode:
             for _rc, _rt in pending_replies:
@@ -5856,61 +6395,68 @@ def _dispatch_due_batches(*, async_mode=False):
         if exc is not None:
             print("[sched] worker unhandled exception: %r" % (exc,), flush=True)
 
-    if async_mode:
-        futures = []
-        saturated_round = 0
-        for cand in candidates:
-            if not _sched_try_acquire(cand[5]):
-                saturated_round += 1
-                with _SCHED_ACTIVE_LOCK:
-                    _SCHED_METRICS["saturated"] += 1
-                _wstart = cand[4].get("wait_started_at")
-                _scan_now = time.time()
-                if _wstart is not None and (_scan_now - float(_wstart)) > SCHED_MAX_WAIT_SECONDS:
-                    _b_id, _c_id, _i_idx, _qtok = cand[:4]
-                    _expired_ok = False
-                    with MT_BATCH_LOCK:
-                        _st = load_mt_batch(_b_id)
-                        if _st:
-                            _li = next((i for i in (_st.get("items") or []) if int(i.get("index") or 0) == _i_idx), None)
-                            if _li and _li.get("status") == "queued" and _li.get("queue_token") == _qtok and not _li.get("command_id"):
-                                _li["status"] = "expired"
-                                _li["error"] = "排队超过 120 秒未发出，本条已跳过"
-                                _li.pop("queued_at", None)
-                                _li.pop("submitted_at", None)
-                                _li.pop("queue_token", None)
-                                _li.pop("wait_started_at", None)
-                                if not any(isinstance(x, dict) and x.get("status") in ("pending", "scheduled", "queued", "dispatching", "dispatched", "running") for x in (_st.get("items") or [])):
-                                    _st["status"] = "expired"
-                                try:
-                                    save_mt_batch(_st)
-                                    _expired_ok = True
-                                except MTBindingError:
-                                    pass
-                    if _expired_ok:
-                        with _SCHED_ACTIVE_LOCK:
-                            _SCHED_METRICS["skipped_late"] += 1
-                        _notify_sched(_c_id, "排队超过 120 秒未发出，本条已跳过")
-                        continue
-                _revert_unsubmitted_queued(cand)
-                continue
-            cand = cand[:6] + (time.time(),)
-            try:
-                fut = _SCHED_DISPATCH_POOL.submit(_run_with_quota, cand)
-            except Exception:
-                _sched_release(cand[5])
-                _revert_unsubmitted_queued(cand)
-                raise
-            fut.add_done_callback(_log_future_exc)
-            futures.append(fut)
-        if saturated_round:
+    futures = []
+    saturated_round = 0
+    late_events = []
+    late_pending = []
+    for cand in candidates:
+        if not _sched_try_acquire(cand[5]):
+            saturated_round += 1
             with _SCHED_ACTIVE_LOCK:
-                sat_total = _SCHED_METRICS["saturated"]
-                late_total = _SCHED_METRICS["skipped_late"]
-            print("[sched] pool/quota saturated round=%d submitted=%d saturated=%d skipped_late=%d" % (
-                saturated_round, len(futures), sat_total, late_total), flush=True)
+                _SCHED_METRICS["saturated"] += 1
+            _wstart = cand[4].get("wait_started_at")
+            _scan_now = time.time()
+            if _wstart is not None and (_scan_now - float(_wstart)) > SCHED_MAX_WAIT_SECONDS:
+                _b_id, _c_id, _i_idx, _qtok = cand[:4]
+                _event_id = None
+                with MT_BATCH_LOCK:
+                    _st = load_mt_batch(_b_id)
+                    if _st:
+                        _li = next((i for i in (_st.get("items") or []) if int(i.get("index") or 0) == _i_idx), None)
+                        if _li and _li.get("status") == "queued" and _li.get("queue_token") == _qtok and not _li.get("command_id"):
+                            _text = "排队超过 120 秒未发出，本条已跳过"
+                            _li["status"] = "expired"
+                            _li["error"] = _text
+                            _li.pop("queued_at", None)
+                            _li.pop("submitted_at", None)
+                            _li.pop("queue_token", None)
+                            _li.pop("wait_started_at", None)
+                            if not any(isinstance(x, dict) and x.get("status") in ("pending", "scheduled", "queued", "dispatching", "dispatched", "running") for x in (_st.get("items") or [])):
+                                _st["status"] = "expired"
+                            _event_id = _sched_outbox_add(
+                                _st, kind="skipped_late", item=_li, chat_id=_c_id,
+                                text=_text, now=_scan_now)
+                            try:
+                                save_mt_batch(_st)
+                            except MTBindingError:
+                                _event_id = None
+                if _event_id:
+                    late_events.append((_b_id, _event_id, "skipped_late"))
+                    late_pending.append((_b_id, _event_id))
+                    continue
+            _revert_unsubmitted_queued(cand)
+            continue
+        cand = cand[:6] + (time.time(),)
+        try:
+            fut = _SCHED_DISPATCH_POOL.submit(_run_with_quota, cand)
+        except Exception:
+            _sched_release(cand[5])
+            _revert_unsubmitted_queued(cand)
+            raise
+        fut.add_done_callback(_log_future_exc)
+        futures.append(fut)
+    if late_events:
+        outbox_events.extend(late_events)
+        _sched_outbox_process(
+            outbox_events, late_pending, async_mode=async_mode)
+    if saturated_round:
+        with _SCHED_ACTIVE_LOCK:
+            sat_total = _SCHED_METRICS["saturated"]
+            late_total = _SCHED_METRICS["skipped_late"]
+        print("[sched] pool/quota saturated round=%d submitted=%d saturated=%d skipped_late=%d" % (
+            saturated_round, len(futures), sat_total, late_total), flush=True)
+    if async_mode:
         return len(futures)
-    futures = [_SCHED_DISPATCH_POOL.submit(_run_candidate, cand) for cand in candidates]
     return sum(f.result() for f in futures)
 
 
@@ -6330,42 +6876,127 @@ def _mt_prune_result_state(state, now=None):
         _save_mt_result_state(state)
 
 
+def _mt_notification_attempted(notice):
+    if not isinstance(notice, dict):
+        return False
+    if str(notice.get("status") or "") in ("sending", "uncertain", "unknown"):
+        return True
+    return _sched_outbox_attempted(notice)
+
+
+def _mt_notification_reconcile_reason(notice, now):
+    if not _mt_notification_attempted(notice):
+        return None
+    first = _sched_outbox_first_attempt_at(notice)
+    if (first is not None
+            and float(now) >= first + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS):
+        return "dedup_window_expired"
+    return "previous_attempt_unknown"
+
+
+def _mt_notification_preflight_recoverable(notice):
+    if str(notice.get("status") or "") not in ("pending", "binding_changed"):
+        return False
+    if notice.get("reconcile_reason") or notice.get("needs_reconcile_at"):
+        return False
+    return not _mt_notification_attempted(notice)
+
+
 def _mt_flush_notifications(state):
     _mt_prune_result_state(state)
     for record in list(state.get("results", {}).values()):
         _mt_prepare_notification(state, record)
     sent = 0
     for key, notice in state.get("notifications", {}).items():
-        if notice["status"] == "sent":
+        if not isinstance(notice, dict) or notice.get("status") == "sent":
             continue
         try:
             customer = lookup_customer(notice["chat_id"]) or {}
+        except Exception as exc:
+            notice["last_error"] = type(exc).__name__
+            if (notice.get("reconcile_reason")
+                    or notice.get("needs_reconcile_at")):
+                notice["status"] = "needs_reconcile"
+            elif not _mt_notification_preflight_recoverable(notice):
+                if notice.get("status") != "needs_reconcile":
+                    _sched_outbox_mark_reconcile(
+                        notice, time.time(), "send_outcome_unknown")
+            try:
+                _save_mt_result_state(state)
+            except Exception:
+                pass
+            continue
+        try:
+            if notice.get("status") == "needs_reconcile":
+                continue
+            if notice.get("reconcile_reason") or notice.get("needs_reconcile_at"):
+                if notice.get("status") != "needs_reconcile":
+                    notice["status"] = "needs_reconcile"
+                    _save_mt_result_state(state)
+                continue
+            now = time.time()
+            reconcile_reason = _mt_notification_reconcile_reason(notice, now)
+            if reconcile_reason:
+                if _sched_outbox_mark_reconcile(notice, now, reconcile_reason):
+                    _save_mt_result_state(state)
+                continue
+            if str(notice.get("status") or "") not in ("pending", "binding_changed"):
+                if _sched_outbox_mark_reconcile(
+                        notice, now, "previous_attempt_unknown"):
+                    _save_mt_result_state(state)
+                continue
             if customer.get("customer_id") != notice["customer_id"]:
                 notice["status"] = "binding_changed"
                 _save_mt_result_state(state)
                 continue
-            # Feishu's deduplication window is finite. After an ambiguous
-            # attempt ages out, require manual reconciliation, not blind resend.
-            if (notice.get("first_attempt_at")
-                    and time.time() - notice["first_attempt_at"] >= 3600):
-                notice["status"] = "needs_reconcile"
+            notice["status"] = "sending"
+            notice["attempts"] = int(notice.get("attempts") or 0) + 1
+            attempt_times = notice.get("attempt_times")
+            if not isinstance(attempt_times, list):
+                attempt_times = []
+            attempt_times.append(now)
+            notice["attempt_times"] = attempt_times
+            if not notice.get("first_attempt_at"):
+                notice["first_attempt_at"] = now
+            notice["last_attempt_at"] = now
+            deadline = (float(notice["first_attempt_at"])
+                        + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS)
+            _save_mt_result_state(state)
+            try:
+                response = reply_with_deadline(
+                    notice["chat_id"], notice["text"], message_id=key,
+                    deadline=deadline, single_attempt=True)
+                if response is None or response.success() is not True:
+                    raise RuntimeError("Feishu acknowledgement missing")
+            except Exception as exc:
+                failed_at = time.time()
+                reason = _sched_outbox_send_error_reason(
+                    notice, failed_at, exc)
+                if not reason:
+                    reason = ("send_not_attempted"
+                              if isinstance(exc, ReplyNotAttempted)
+                              else "send_outcome_unknown")
+                _sched_outbox_mark_reconcile(notice, failed_at, reason)
+                notice["last_error"] = type(exc).__name__
                 _save_mt_result_state(state)
                 continue
-            notice["status"] = "sending"
-            notice["attempts"] += 1
-            notice.setdefault("first_attempt_at", time.time())
-            _save_mt_result_state(state)
-            response = reply(notice["chat_id"], notice["text"], message_id=key)
-            if response is None or response.success() is not True:
-                raise RuntimeError("Feishu acknowledgement missing")
             notice["status"] = "sent"
             notice["sent_at"] = time.time()
-            state["seen"][notice["command_id"]] = time.time()
+            notice.pop("last_error", None)
+            notice.pop("reconcile_reason", None)
+            notice.pop("needs_reconcile_at", None)
+            state.setdefault("seen", {})[notice["command_id"]] = time.time()
             sent += 1
+            _save_mt_result_state(state)
         except Exception as exc:
-            notice["status"] = "uncertain"
             notice["last_error"] = type(exc).__name__
-        _save_mt_result_state(state)
+            if notice.get("status") != "needs_reconcile":
+                _sched_outbox_mark_reconcile(
+                    notice, time.time(), "send_outcome_unknown")
+            try:
+                _save_mt_result_state(state)
+            except Exception:
+                pass
     return sent
 
 
@@ -6632,13 +7263,28 @@ def _mt_change_schedule_locked(chat_id, text):
                 or not batch.get('topics_answered')):
             return reply(chat_id, '\u6ca1\u6709\u53ef\u5b89\u5168\u6539\u671f\u7684\u5f53\u524d\u8349\u7a3f\uff1b\u5df2\u53d6\u6d88\u3001\u5728\u9014\u6216\u5f85\u6838\u5b9e\u6279\u6b21\u4e0d\u80fd\u7531\u6539\u671f\u6062\u590d\u3002')
         batch_id = batch['batch_id']
+        if batch.get('edit_token') or any(
+                not isinstance(item, dict)
+                or item.get('edit_token')
+               or str(item.get('status') or '') not in ('pending', 'scheduled')
+               for item in (batch.get('items') or [])):
+            return reply(chat_id, '\u6ca1\u6709\u53ef\u5b89\u5168\u6539\u671f\u7684\u5f53\u524d\u8349\u7a3f\uff1b\u5df2\u53d6\u6d88\u3001\u5728\u9014\u6216\u5f85\u6838\u5b9e\u6279\u6b21\u4e0d\u80fd\u7531\u6539\u671f\u6062\u590d\u3002')
+        edit_token = uuid.uuid4().hex
+        edit_started_at = time.time()
         batch['status'] = 'editing'
         batch['confirmation_digest'] = None
         batch['draft_revision'] = int(batch.get('draft_revision') or 0) + 1
+        batch['edit_token'] = edit_token
+        batch['edit_started_at'] = edit_started_at
         expected_rev = batch['draft_revision']
         for item in batch['items']:
-            item['status'] = 'pending'
+            item['status'] = 'editing'
+            item['edit_token'] = edit_token
+            item['edit_started_at'] = edit_started_at
             item.pop('wait_started_at', None)
+            item.pop('queued_at', None)
+            item.pop('submitted_at', None)
+            item.pop('queue_token', None)
             _mt_clear_credentials(item)
         save_mt_batch(batch)
         items_copy = json.loads(json.dumps(batch['items']))
@@ -6657,10 +7303,18 @@ def _mt_change_schedule_locked(chat_id, text):
                     _mt_cancel_state(live)
                     save_mt_batch(live)
                 return reply(chat_id, '\u6539\u671f\u671f\u95f4\u6279\u6b21\u5df2\u53d6\u6d88\uff0c\u672a\u6062\u590d\u8be5\u6279\u6b21\u3002')
-            if live.get('status') != 'editing' or live.get('draft_revision') != expected_rev:
+            if (live.get('status') != 'editing'
+                    or live.get('edit_token') != edit_token
+                    or live.get('draft_revision') != expected_rev):
                 raise MTBindingError('batch state or revision changed during reschedule')
+            for item in items_copy:
+                item['status'] = 'pending'
+                item.pop('edit_token', None)
+                item.pop('edit_started_at', None)
             live['items'] = items_copy
             live['status'] = 'pending'
+            live.pop('edit_token', None)
+            live.pop('edit_started_at', None)
             live['expires_at'] = time.time() + PENDING_TTL_SECONDS
             live['confirmation_digest'] = _mt_contract_digest(live)
             save_mt_batch(live)
@@ -6674,9 +7328,23 @@ def _mt_change_schedule_locked(chat_id, text):
     except Exception:
         with MT_BATCH_LOCK:
             live = load_mt_batch(batch_id)
-            if live and not _mt_is_cancelled(live) and live.get('draft_revision') == expected_rev:
+            if (live and not _mt_is_cancelled(live)
+                    and live.get('status') == 'editing'
+                    and live.get('edit_token') == edit_token
+                    and live.get('draft_revision') == expected_rev):
                 live['status'] = 'needs_reconcile'
                 live['reason'] = 'reschedule incomplete; no automatic dispatch'
+                live['confirmation_digest'] = None
+                live.pop('edit_token', None)
+                live.pop('edit_started_at', None)
+                for item in live.get('items') or []:
+                    if (item.get('edit_token') == edit_token
+                            or item.get('status') == 'editing'):
+                        item['status'] = 'needs_reconcile'
+                        item['error'] = 'reschedule incomplete; no automatic dispatch'
+                        item.pop('edit_token', None)
+                        item.pop('edit_started_at', None)
+                        _mt_clear_credentials(item)
                 save_mt_batch(live)
         return reply(chat_id, '\u6539\u671f\u672a\u5b8c\u6210\uff0c\u5df2\u505c\u6b62\u672c\u6279\u8c03\u5ea6\uff0c\u9700\u8981\u6838\u5bf9\u540e\u91cd\u65b0\u51c6\u5907\u3002')
 
@@ -7011,10 +7679,15 @@ def _mt_cancel_state(state):
     state['cancel_requested'] = True
     state.setdefault('cancelled_at', time.time())
     for item in state.get('items') or []:
-        if item.get('status') in ('pending', 'scheduled', 'planned', 'paused', 'queued') and not item.get('command_id'):
+        if item.get('status') in ('pending', 'scheduled', 'planned', 'paused', 'queued', 'editing') and not item.get('command_id'):
             item['status'] = 'skipped'
             item['error'] = 'cancelled by customer'
             _mt_clear_credentials(item)
+        if isinstance(item, dict):
+            item.pop('edit_token', None)
+            item.pop('edit_started_at', None)
+    state.pop('edit_token', None)
+    state.pop('edit_started_at', None)
     statuses = {i.get('status') for i in state.get('items') or []}
     state['status'] = ('needs_reconcile' if 'needs_reconcile' in statuses else
                        'cancelling' if statuses & {'dispatching', 'dispatched', 'running'} else 'cancelled')

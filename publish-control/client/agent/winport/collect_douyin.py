@@ -6,7 +6,7 @@ Interface parity with the Mac side (attribution/douyin_creator_collect.py):
   * attach to an ALREADY OPEN browser over CDP; never launch/close the
     customer's browser (login-state reuse discipline)
   * never read, print or persist cookies; the audit layer redacts
-  * output out/douyin/作品列表导出_<YYYYMMDD>.json|csv
+  * output out/douyin/作品列表导出_<YYYYMMDD>_<uid>.json|csv
 
 Column contract: the source documents require "13 columns" but do not enumerate
 them, so the collector is data-driven -- it reads the real header, records the
@@ -20,10 +20,14 @@ a browser.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import os
 import re
 import json
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import contextlib
@@ -97,24 +101,63 @@ def normalize_account(payload) -> dict:
     return {}
 
 
+def _account_identity(normalized) -> str:
+    if not isinstance(normalized, dict):
+        return ""
+    account = normalized.get("account")
+    nested = account if isinstance(account, dict) else {}
+    for value in (
+        nested.get("account_id"), nested.get("uid"), nested.get("sec_uid"),
+        normalized.get("account_id"), normalized.get("uid"),
+        normalized.get("sec_uid"),
+    ):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _stable_account_token(account_id: str) -> str:
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", account_id).strip("._-")[:40]
+    digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:10]
+    return "uid-%s-%s" % (safe or "acct", digest)
+
+
 def _account_suffix(normalized) -> str:
-    """多号共机时按账号分开落盘，避免后一个号覆盖前一个号。"""
+    """昵称只做可读后缀；唯一隔离由稳定 account_id 承担。"""
     account = normalized.get("account") if isinstance(normalized, dict) else None
     name = ""
     if isinstance(account, dict):
         name = str(account.get("account_name") or "").strip()
+    if not name and isinstance(normalized, dict):
+        name = str(normalized.get("account_name") or "").strip()
     if not name:
         return ""
     safe = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", name)[:20]
     return ("_" + safe) if safe else ""
 
 
-def write_outputs(layout, normalized, *, day=None):
+def _operation_token(operation_id) -> str:
+    raw = str(operation_id or "").strip()
+    if not raw:
+        return "op-%s" % uuid.uuid4().hex[:16]
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", raw).strip("._-")[:16] or "op"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return "op-%s-%s-%s" % (safe, digest, uuid.uuid4().hex[:8])
+
+
+def write_outputs(layout, normalized, *, day=None, operation_id=None):
     day = day or time.strftime("%Y%m%d")
+    account_id = _account_identity(normalized)
+    if account_id:
+        identity = _stable_account_token(account_id)
+    else:
+        identity = _operation_token(operation_id)
     suffix = _account_suffix(normalized)
     layout.out_douyin.mkdir(parents=True, exist_ok=True)
-    json_path = layout.out_douyin / f"作品列表导出_{day}{suffix}.json"
-    csv_path = layout.out_douyin / f"作品列表导出_{day}{suffix}.csv"
+    stem = f"作品列表导出_{day}_{identity}{suffix}"
+    json_path = layout.out_douyin / f"{stem}.json"
+    csv_path = layout.out_douyin / f"{stem}.csv"
     write_json(json_path, normalized)
     # 1.2.5: build the CSV in memory and write it atomically -- a plain "w" open
     # truncates the day's file before the first row is written (GPT item 12).
@@ -143,7 +186,8 @@ def _existing_site_page(context, host):
     return None
 
 
-def collect_offline(layout, xlsx_path, *, day=None, account=None, **kw):
+def collect_offline(layout, xlsx_path, *, day=None, account=None,
+                    operation_id=None, **kw):
     rows = read_xlsx(xlsx_path)
     normalized = normalize_export(rows, **kw)
     if isinstance(account, dict) and account:
@@ -151,10 +195,12 @@ def collect_offline(layout, xlsx_path, *, day=None, account=None, **kw):
         normalized["account_name"] = account.get("account_name", "")
         normalized["account_id"] = account.get("account_id", "")
     return {"normalized": normalized,
-            "outputs": write_outputs(layout, normalized, day=day)}
+            "outputs": write_outputs(layout, normalized, day=day,
+                                     operation_id=operation_id)}
 
 
-def collect_via_cdp(layout, cdp_url=None, port=None, env_id=None, lock_held=False, **kw):
+def collect_via_cdp(layout, cdp_url=None, port=None, env_id=None, lock_held=False,
+                    operation_id=None, **kw):
     """Attach over CDP via Playwright and pull the same-origin export.
 
     Requires the customer's browser to already be open with the dedicated
@@ -185,46 +231,58 @@ def collect_via_cdp(layout, cdp_url=None, port=None, env_id=None, lock_held=Fals
     lock_ctx = contextlib.nullcontext() if lock_held else acquire_env_lock(layout, resolved_env_id)
     if lock_ctx is None:
         raise ConfigError("当前浏览器环境正在发布或保活中，请稍后重试取数。")
-    with lock_ctx:
-        with sync_playwright() as pw:
-            try:
-                browser = pw.chromium.connect_over_cdp(cdp_url)
-            except Exception as exc:
-                raise ConfigError(
-                    "未检测到已登录的工作台，请先打开并登录后再取数。") from exc
-            contexts = browser.contexts
-            if not contexts:
-                raise ConfigError("未检测到已登录的工作台，请先打开并登录后再取数。")
-            page = _existing_site_page(contexts[0], "creator.douyin.com")
-            created_page = page is None
-            if page is None:
-                page = contexts[0].new_page()
-            try:
-                account = {}
+    operation_id = str(operation_id or uuid.uuid4().hex)
+    safe_operation_id = (re.sub(r"[^0-9A-Za-z_.-]+", "_", operation_id)
+                         .strip("._-")[:40] or "op")
+    layout.run.mkdir(parents=True, exist_ok=True)
+    staged_fd, staged_name = tempfile.mkstemp(
+        prefix="douyin-export-%s-" % safe_operation_id,
+        suffix=".xlsx", dir=str(layout.run))
+    os.close(staged_fd)
+    staged_path = Path(staged_name)
+    staged = {"operation_id": operation_id, "path": staged_path, "account": {}}
+    try:
+        with lock_ctx:
+            with sync_playwright() as pw:
                 try:
-                    info = page.request.get(
-                        f"https://{ACCOUNT_INFO_ENDPOINT}", timeout=15000)
-                    if getattr(info, "ok", False):
-                        account = normalize_account(info.json())
-                except Exception:
-                    account = {}
-                try:
-                    response = page.request.get(
-                        f"https://{EXPORT_ENDPOINT}", timeout=120000)
+                    browser = pw.chromium.connect_over_cdp(cdp_url)
                 except Exception as exc:
                     raise ConfigError(
-                        "作品列表下载失败，请确认工作台已打开并登录。") from exc
-                body = response.body()
-                tmp = layout.run / "douyin-export.xlsx"
-                tmp.write_bytes(body)
-            finally:
-                if created_page:
-                    page.close()
-    result = collect_offline(layout, tmp, account=account, **kw)
-    if account:
-        result["normalized"]["account"] = account
-        result["normalized"]["account_name"] = account.get("account_name", "")
-        result["normalized"]["account_id"] = account.get("account_id", "")
-        from .jsonio import write_json
-        write_json(result["outputs"]["json"], result["normalized"])
-    return result
+                        "未检测到已登录的工作台，请先打开并登录后再取数。") from exc
+                contexts = browser.contexts
+                if not contexts:
+                    raise ConfigError("未检测到已登录的工作台，请先打开并登录后再取数。")
+                page = _existing_site_page(contexts[0], "creator.douyin.com")
+                created_page = page is None
+                if page is None:
+                    page = contexts[0].new_page()
+                try:
+                    account = {}
+                    try:
+                        info = page.request.get(
+                            f"https://{ACCOUNT_INFO_ENDPOINT}", timeout=15000)
+                        if getattr(info, "ok", False):
+                            account = normalize_account(info.json())
+                    except Exception:
+                        account = {}
+                    try:
+                        response = page.request.get(
+                            f"https://{EXPORT_ENDPOINT}", timeout=120000)
+                    except Exception as exc:
+                        raise ConfigError(
+                            "作品列表下载失败，请确认工作台已打开并登录。") from exc
+                    body = response.body()
+                    staged_path.write_bytes(body)
+                    staged["account"] = dict(account or {})
+                finally:
+                    if created_page:
+                        page.close()
+        result = collect_offline(
+            layout, staged["path"], account=staged["account"],
+            operation_id=operation_id, **kw)
+        return result
+    finally:
+        try:
+            staged_path.unlink()
+        except OSError:
+            pass

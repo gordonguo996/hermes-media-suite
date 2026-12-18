@@ -538,10 +538,464 @@ def _run_dirs(layout: Layout) -> list[Path]:
     return dirs
 
 
+_UNVERIFIED = object()
+_PENDING = object()
+_LIFECYCLE_STATES = ("disabled", "starting", "running", "draining", "stopped")
+
+
+class _LifecycleValue(str):
+    """String state that can also be called as ``lifecycle_state()``."""
+
+    def __call__(self):
+        return str(self)
+
+
+def _log_optional(layout: Layout | None, message: str) -> None:
+    if layout is not None:
+        log_event(layout, message)
+
+
+def _slot_lifecycle(slot) -> str | None:
+    if not isinstance(slot, dict):
+        return None
+    for key in ("lifecycle", "state"):
+        value = slot.get(key)
+        if value in _LIFECYCLE_STATES:
+            return value
+    if "poller" in slot and slot.get("poller") is not None:
+        return "running"
+    return None
+
+
+def _object_lifecycle(obj) -> str | None:
+    if obj is None:
+        return None
+    for attr_name in ("lifecycle_state", "state", "status"):
+        if not hasattr(obj, attr_name):
+            continue
+        attr = getattr(obj, attr_name)
+        try:
+            value = attr() if callable(attr) and not isinstance(attr, str) else attr
+        except Exception:
+            continue
+        if isinstance(value, dict):
+            value = value.get("state") or value.get("lifecycle")
+        if value in _LIFECYCLE_STATES:
+            return value
+        if isinstance(value, str):
+            if value in ("active", "polling", "executing", "idle", "connected", "ready"):
+                return "running"
+            if value in ("connecting", "reconnecting", "initializing"):
+                return "starting"
+            if value in ("stopping", "shutting_down"):
+                return "draining"
+            if value in ("unprovisioned", "unsupported"):
+                return "disabled"
+            if value in ("error", "failed", "startup_error"):
+                return "stopped"
+    return None
+
+
+def _tracker_call(tracker, name, *args, **kwargs):
+    fn = getattr(tracker, name, None)
+    if callable(fn):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            return _UNVERIFIED
+    return _UNVERIFIED
+
+
+def _remote_agent_tracker(runtime):
+    if runtime is not None:
+        tracker = getattr(runtime, "remote_agent", None)
+        if tracker is not None:
+            return tracker
+    try:
+        from . import remote_agent
+        return remote_agent
+    except Exception:
+        return None
+
+
+class RuntimeCoordinator:
+    """Single owner for every entry point that can accept runtime work.
+
+    ``poller_slot`` is main's live ``{"poller": AgentPoller | None,
+    "lifecycle": ...}`` dict.  A ``starting``/``running``/``draining`` slot
+    whose poller is momentarily ``None`` is a transition, not proof that the
+    acceptor is stopped.  ``control_service_getter`` and
+    ``remote_channel_getter`` return live owners or ``None`` only when main has
+    proven none exists.  The operator channel is process-wide and is always
+    part of the same quiesce contract.  ``restart_lock`` must be the lock main
+    uses for start/restart/recheck so a freeze and a panel restart cannot
+    interleave.
+    """
+
+    def __init__(self, *, poller_slot=None, control_service_getter=None,
+                 remote_channel_getter=None, remote_agent=None,
+                 restart_lock=None):
+        self.poller_slot = poller_slot
+        self.control_service_getter = control_service_getter
+        self.remote_channel_getter = remote_channel_getter
+        self.remote_agent = remote_agent
+        self.restart_lock = restart_lock if restart_lock is not None else threading.RLock()
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._freeze_owners = set()
+        self._components = {}
+        self._manual_lifecycle = None
+        self._saved_manual = None
+        self._update_active = False
+
+    def register_component(self, name, obj=None, state=None):
+        name = str(name)
+        if state is not None and state not in _LIFECYCLE_STATES:
+            raise ValueError(f"invalid lifecycle state: {state!r}")
+        with self._lock:
+            self._components[name] = {"obj": obj, "state": state}
+            self._cond.notify_all()
+        return obj
+
+    def set_component_state(self, name, state):
+        if state not in _LIFECYCLE_STATES:
+            raise ValueError(f"invalid lifecycle state: {state!r}")
+        with self._lock:
+            item = self._components.setdefault(str(name), {"obj": None, "state": state})
+            item["state"] = state
+            self._cond.notify_all()
+
+    def component_state(self, name):
+        with self._lock:
+            item = self._components.get(str(name))
+            if item and item.get("state") in _LIFECYCLE_STATES:
+                return str(item["state"])
+        return None
+
+    def _component_states(self):
+        states = {}
+        for name, item in self._components.items():
+            if item.get("state") in _LIFECYCLE_STATES:
+                states[name] = item["state"]
+        slot_state = _slot_lifecycle(self.poller_slot)
+        if slot_state is not None:
+            states["poller"] = slot_state
+        getter = self.control_service_getter
+        if callable(getter):
+            try:
+                service = getter()
+            except Exception:
+                service = _UNVERIFIED
+            if service is _UNVERIFIED:
+                states["control_service"] = "starting"
+            elif service is not None:
+                states["control_service"] = _object_lifecycle(service) or "running"
+        rc_getter = self.remote_channel_getter
+        if callable(rc_getter):
+            try:
+                channel = rc_getter()
+            except Exception:
+                channel = _UNVERIFIED
+            if channel is _UNVERIFIED:
+                states["remote_channel"] = "starting"
+            elif channel is not None:
+                states["remote_channel"] = _object_lifecycle(channel) or "running"
+        tracker = _remote_agent_tracker(self)
+        if tracker is not None:
+            state = _object_lifecycle(tracker)
+            if state is not None:
+                states["remote_agent"] = state
+        return states
+
+    def current_lifecycle(self) -> str:
+        with self._lock:
+            if self._freeze_owners:
+                return "draining"
+            states = self._component_states()
+            if self._manual_lifecycle is not None:
+                live = [s for s in states.values() if s in ("starting", "running", "draining")]
+                if not live or self._manual_lifecycle in ("starting", "draining"):
+                    return self._manual_lifecycle
+            if "starting" in states.values():
+                return "starting"
+            if "running" in states.values():
+                return "running"
+            if "draining" in states.values():
+                return "draining"
+            if states and all(s == "disabled" for s in states.values()):
+                return "disabled"
+            return "stopped"
+
+    @property
+    def lifecycle_state(self):
+        return _LifecycleValue(self.current_lifecycle())
+
+    @property
+    def state(self):
+        return self.lifecycle_state
+
+    def get_lifecycle_state(self):
+        return self.current_lifecycle()
+
+    def set_lifecycle(self, state):
+        if state not in _LIFECYCLE_STATES:
+            raise ValueError(f"invalid lifecycle state: {state!r}")
+        with self._lock:
+            self._manual_lifecycle = state
+            if isinstance(self.poller_slot, dict):
+                self.poller_slot["lifecycle"] = state
+            self._cond.notify_all()
+
+    transition = set_lifecycle
+
+    def starts_allowed(self, component=None):
+        with self._lock:
+            if self._freeze_owners:
+                return False
+            if self._manual_lifecycle == "draining":
+                return False
+            if _slot_lifecycle(self.poller_slot) == "draining":
+                return False
+            if component:
+                item = self._components.get(str(component))
+                if item and item.get("state") == "draining":
+                    return False
+            try:
+                states = self._component_states()
+            except Exception:
+                return False
+            if "draining" in states.values():
+                return False
+            return True
+
+    def assert_starts_allowed(self, component=None):
+        if not self.starts_allowed(component):
+            raise RuntimeError("runtime start is frozen during update/drain")
+
+    def freeze_starts(self, owner="manual"):
+        owner = str(owner or "manual")
+        became_frozen = False
+        with self.restart_lock:
+            with self._lock:
+                became_frozen = not self._freeze_owners
+                self._freeze_owners.add(owner)
+                self._cond.notify_all()
+            if became_frozen:
+                tracker = _remote_agent_tracker(self)
+                if tracker is not None:
+                    _tracker_call(tracker, "freeze_start")
+
+    def unfreeze_starts(self, owner="manual"):
+        owner = str(owner or "manual")
+        was_present = False
+        now_empty = False
+        with self.restart_lock:
+            with self._lock:
+                was_present = owner in self._freeze_owners
+                self._freeze_owners.discard(owner)
+                now_empty = not self._freeze_owners
+                self._cond.notify_all()
+            if was_present and now_empty:
+                tracker = _remote_agent_tracker(self)
+                if tracker is not None:
+                    _tracker_call(tracker, "unfreeze_start")
+
+    freeze = freeze_starts
+    unfreeze = unfreeze_starts
+
+    @property
+    def is_frozen(self):
+        with self._lock:
+            return bool(self._freeze_owners)
+
+    def begin_update(self, owner="update"):
+        with self._lock:
+            if not self._update_active:
+                self._saved_manual = self._manual_lifecycle
+                self._update_active = True
+        self.freeze_starts(owner)
+
+    def _finish_update_locked(self, restore=True):
+        self._update_active = False
+        self._manual_lifecycle = self._saved_manual if restore else None
+        self._saved_manual = None
+        if restore and isinstance(self.poller_slot, dict):
+            poller = self.poller_slot.get("poller")
+            if poller is not None:
+                self.poller_slot["lifecycle"] = "running"
+            elif self.poller_slot.get("lifecycle") == "draining":
+                self.poller_slot["lifecycle"] = "stopped"
+        self._cond.notify_all()
+
+    def end_update(self, owner="update", restore=True):
+        with self.restart_lock:
+            self.unfreeze_starts(owner)
+            with self._lock:
+                self._finish_update_locked(restore)
+
+    def recover_after_update(self, layout=None, owner="update", restore=True):
+        """Unfreeze update/drain/stop and restore previously active acceptors."""
+        owner = str(owner or "update")
+        with self.restart_lock:
+            self.unfreeze_starts(owner)
+            self.unfreeze_starts("drain")
+            self.unfreeze_starts("stop")
+            with self._lock:
+                self._finish_update_locked(restore)
+            if layout is not None:
+                return _resume_agentpoll(layout, runtime=self)
+            _resume_remote_agent(None, runtime=self)
+            tracker = _remote_agent_tracker(self)
+            verify = getattr(tracker, "verify_running", None) if tracker is not None else None
+            if callable(verify):
+                try:
+                    return bool(verify())
+                except Exception:
+                    return False
+            return True
+
+    def is_busy(self):
+        return _runtime_busy(self)
+
+
+def _runtime_pollers(runtime) -> object | list[object]:
+    slot = getattr(runtime, "poller_slot", None) if runtime is not None else None
+    if not isinstance(slot, dict) or "poller" not in slot:
+        return _UNVERIFIED
+    poller = slot.get("poller")
+    state = _slot_lifecycle(slot)
+    if poller is None:
+        if state in ("disabled", "stopped"):
+            return []
+        return _PENDING
+    return [poller]
+
+
+def _runtime_control_services(layout: Layout, runtime) -> object | list[object]:
+    getter = getattr(runtime, "control_service_getter", None) if runtime is not None else None
+    if not callable(getter):
+        return _UNVERIFIED
+    try:
+        service = getter()
+    except Exception as exc:
+        _log_optional(layout, "control service ownership lookup failed; failing closed: "
+                      + _safe_reason(exc))
+        return _UNVERIFIED
+    return [] if service is None else [service]
+
+
+def _runtime_remote_channels(layout: Layout, runtime) -> object | list[object]:
+    getter = getattr(runtime, "remote_channel_getter", None) if runtime is not None else None
+    if not callable(getter):
+        return [] if runtime is not None else _UNVERIFIED
+    try:
+        channel = getter()
+    except Exception as exc:
+        _log_optional(layout, "remote channel ownership lookup failed; failing closed: "
+                      + _safe_reason(exc))
+        return _UNVERIFIED
+    return [] if channel is None else [channel]
+
+
+def _runtime_freeze_starts(runtime, owner="update"):
+    if runtime is not None:
+        fn = getattr(runtime, "freeze_starts", None)
+        if callable(fn):
+            fn(owner=owner)
+            return True
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is not None:
+        fn = getattr(tracker, "freeze_start", None)
+        if callable(fn):
+            fn()
+            return True
+    return False
+
+
+def _runtime_unfreeze_starts(runtime, owner="update"):
+    if runtime is not None:
+        fn = getattr(runtime, "unfreeze_starts", None)
+        if callable(fn):
+            fn(owner=owner)
+            return
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is not None:
+        fn = getattr(tracker, "unfreeze_start", None)
+        if callable(fn):
+            fn()
+
+
+def _matches_layout_data(obj: object, target_data: Path) -> bool:
+    obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
+    obj_data = (getattr(obj_layout, "data", None) if obj_layout is not None
+                else getattr(obj, "data", None))
+    if obj_data is None:
+        return True
+    try:
+        return Path(obj_data).resolve() == target_data
+    except OSError:
+        return False
+
+
+_POLLER_CAPABILITIES = (
+    "begin_drain", "drain", "wait_drained", "wait_idle", "is_busy", "busy",
+    "active_count", "stop",
+)
+
+
+def _is_poller_component(obj: object) -> bool:
+    return any(hasattr(obj, name) for name in _POLLER_CAPABILITIES)
+
+
+def _poller_busy_state(obj: object) -> bool | None:
+    """Return True/False when the object proves its state, None if unknown."""
+    checked = False
+    for attr_name in ("is_busy", "busy", "active_count"):
+        if not hasattr(obj, attr_name):
+            continue
+        attr = getattr(obj, attr_name)
+        try:
+            val = attr() if callable(attr) else attr
+        except Exception:
+            return None
+        if isinstance(val, bool):
+            checked = True
+            if val:
+                return True
+        elif isinstance(val, int):
+            checked = True
+            if val > 0:
+                return True
+        else:
+            return None
+    return False if checked else None
+
+
+def _module_busy_state(mod: object) -> bool | None:
+    values = []
+    for name in ("is_busy", "active_count"):
+        attr = getattr(mod, name, None)
+        if attr is None:
+            continue
+        try:
+            val = attr() if callable(attr) else attr
+        except Exception:
+            return True
+        if isinstance(val, bool):
+            values.append(val)
+        elif isinstance(val, int):
+            values.append(val > 0)
+        else:
+            return True
+    return any(values) if values else None
+
+
 def _agentpoll_instances(layout: Layout) -> tuple[object | None, list[object]]:
     try:
         from . import agentpoll
-    except Exception:
+    except Exception as exc:
+        log_event(layout, "agentpoll discovery failed: import error: "
+                  + _safe_reason(exc))
         return None, []
     instances: list[object] = []
     try:
@@ -554,29 +1008,357 @@ def _agentpoll_instances(layout: Layout) -> tuple[object | None, list[object]]:
             for obj in gc.get_referrers(cls):
                 if not isinstance(obj, cls):
                     continue
-                obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
-                obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
-                if obj_data is not None:
-                    try:
-                        if Path(obj_data).resolve() != target_data:
-                            continue
-                    except OSError:
-                        continue
+                if not _matches_layout_data(obj, target_data):
+                    continue
                 if obj not in instances:
                     instances.append(obj)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_event(layout, "agentpoll discovery failed: " + _safe_reason(exc))
+        return None, []
     return agentpoll, instances
 
 
-def _set_agentpoll_draining(layout: Layout, draining: bool) -> None:
-    mod, instances = _agentpoll_instances(layout)
-    if mod is None:
-        return
+def _control_service_instances(layout: Layout) -> tuple[object | None, list[object]]:
+    try:
+        from .remote_channel import ControlService
+    except Exception as exc:
+        log_event(layout, "control service discovery failed: import error: "
+                  + _safe_reason(exc))
+        return None, []
+    instances: list[object] = []
+    try:
+        import gc
+        target_data = Path(layout.data).resolve()
+        for obj in gc.get_referrers(ControlService):
+            if not isinstance(obj, ControlService):
+                continue
+            if not _matches_layout_data(obj, target_data):
+                continue
+            if obj not in instances:
+                instances.append(obj)
+    except Exception as exc:
+        log_event(layout, "control service discovery failed: " + _safe_reason(exc))
+        return None, []
+    return ControlService, instances
+
+
+def _remote_agent_busy(layout: Layout | None, runtime=None) -> bool:
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is None:
+        _log_optional(layout, "remote agent runtime unavailable; failing closed")
+        return True
+    state = _object_lifecycle(tracker)
+    if state == "starting":
+        return True
+    if state in ("disabled", "stopped"):
+        value = _tracker_call(tracker, "is_busy")
+        if value is _UNVERIFIED:
+            return False
+        return bool(value) if isinstance(value, (bool, int)) else True
+    value = _tracker_call(tracker, "is_busy")
+    if value is _UNVERIFIED:
+        value = _tracker_call(tracker, "active_count")
+        if value is _UNVERIFIED:
+            _log_optional(layout, "remote agent busy state unverified; failing closed")
+            return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value > 0
+    return True
+
+
+def _drain_remote_agent(layout: Layout, runtime=None) -> bool:
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is None:
+        _log_optional(layout, "remote agent runtime unavailable; failing closed")
+        return False
+    state = _object_lifecycle(tracker)
+    if state in ("disabled", "stopped") and not _remote_agent_busy(layout, runtime):
+        return True
+    if state == "starting":
+        _log_optional(layout, "remote agent is still starting; cannot prove drained")
+        return False
+    fn = getattr(tracker, "begin_drain", None) or getattr(tracker, "drain", None)
+    if callable(fn):
+        try:
+            try:
+                res = fn(wait=False)
+            except TypeError:
+                res = fn()
+        except Exception as exc:
+            _log_optional(layout, "remote agent drain failed: " + _safe_reason(exc))
+            return False
+        if res is False:
+            _log_optional(layout, "update commit deferred: remote agent is busy")
+            return False
+    elif state != "draining":
+        _log_optional(layout, "remote agent drain state unverified; failing closed")
+        return False
+    if _remote_agent_busy(layout, runtime):
+        _log_optional(layout, "update commit deferred: remote agent operation is active")
+        return False
+    state = _object_lifecycle(tracker)
+    if state not in ("draining", "disabled", "stopped"):
+        _log_optional(layout, "remote agent did not enter draining state")
+        return False
+    return True
+
+
+def _stop_remote_agent(layout: Layout, runtime=None) -> bool:
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is None:
+        _log_optional(layout, "remote agent runtime unavailable; failing closed")
+        return False
+    state = _object_lifecycle(tracker)
+    busy = _remote_agent_busy(layout, runtime)
+    if state in ("disabled", "stopped") and not busy:
+        return True
+    if state == "starting":
+        _log_optional(layout, "remote agent is still starting; cannot prove stopped")
+        return False
+    fn = getattr(tracker, "stop", None)
+    if not callable(fn):
+        return bool(state in ("disabled", "stopped") and not busy)
+    if busy:
+        try:
+            try:
+                fn(wait=False)
+            except TypeError:
+                fn()
+        except Exception:
+            pass
+        _log_optional(layout, "update restart aborted: remote agent operation is active")
+        return False
+    try:
+        try:
+            res = fn(wait=True, timeout=2.0)
+        except TypeError:
+            res = fn()
+    except Exception as exc:
+        _log_optional(layout, "remote agent stop failed: " + _safe_reason(exc))
+        return False
+    if res is False:
+        _log_optional(layout, "update restart aborted: remote agent stop returned False")
+        return False
+    if _remote_agent_busy(layout, runtime):
+        return False
+    return True
+
+
+def _resume_remote_agent(layout: Layout | None, runtime=None):
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is None:
+        return None
+    resume_fn = getattr(tracker, "resume_remote_agent", None)
+    if callable(resume_fn):
+        try:
+            try:
+                return resume_fn(runtime=runtime)
+            except TypeError:
+                return resume_fn()
+        except Exception as exc:
+            _log_optional(layout, "remote agent resume failed: " + _safe_reason(exc))
+    cancel_fn = (getattr(tracker, "cancel_drain", None)
+                 or getattr(tracker, "resume_from_drain", None)
+                 or getattr(tracker, "resume", None))
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception as exc:
+            _log_optional(layout, "remote agent cancel drain failed: " + _safe_reason(exc))
+    return None
+
+
+def _service_busy_state(service: object, layout: Layout | None) -> bool:
+    state = _object_lifecycle(service)
+    if state == "starting":
+        return True
+    is_busy = getattr(service, "is_busy", None)
+    if callable(is_busy):
+        try:
+            value = is_busy()
+        except Exception as exc:
+            _log_optional(layout, "control service busy check failed; failing closed: "
+                          + _safe_reason(exc))
+            return True
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value > 0
+        return True
+    busy = getattr(service, "busy", None)
+    if busy is None or not callable(getattr(busy, "locked", None)):
+        _log_optional(layout, "control service busy state unverified; failing closed")
+        return True
+    try:
+        return bool(busy.locked())
+    except Exception as exc:
+        _log_optional(layout, "control service busy check failed; failing closed: "
+                      + _safe_reason(exc))
+        return True
+
+
+def _channel_busy_state(channel: object, layout: Layout | None) -> bool:
+    state = _object_lifecycle(channel)
+    if state == "starting":
+        return True
+    is_busy = getattr(channel, "is_busy", None)
+    if callable(is_busy):
+        try:
+            value = is_busy()
+        except Exception:
+            return True
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value > 0
+        return True
+    service = getattr(channel, "service", None)
+    if service is not None:
+        return _service_busy_state(service, layout)
+    return False
+
+
+def _drain_control_services(layout: Layout, runtime=None) -> bool:
+    services = _runtime_control_services(layout, runtime)
+    if services is _UNVERIFIED:
+        cls, discovered = _control_service_instances(layout)
+        if cls is None:
+            _log_optional(layout, "control service drain check unavailable; failing closed")
+            return False
+        if not discovered:
+            if runtime is not None:
+                _log_optional(layout, "control service discovery found no instance; failing closed")
+                return False
+            services = []
+        else:
+            services = discovered
+    for service in services:
+        state = _object_lifecycle(service)
+        if state == "starting":
+            _log_optional(layout, "control service is still starting; cannot prove drained")
+            return False
+        drain_fn = getattr(service, "begin_drain", None) or getattr(service, "drain", None)
+        if callable(drain_fn):
+            try:
+                try:
+                    res = drain_fn(wait=False)
+                except TypeError:
+                    res = drain_fn()
+            except Exception as exc:
+                _log_optional(layout, "control service drain failed: " + _safe_reason(exc))
+                return False
+            if res is False:
+                _log_optional(layout, "update commit deferred: control service is busy")
+                return False
+        elif state != "draining" and _service_busy_state(service, layout) is not False:
+            _log_optional(layout, "control service drain could not be verified")
+            return False
+        if _service_busy_state(service, layout):
+            _log_optional(layout, "update commit deferred: control service operation is active")
+            return False
+    channels = _runtime_remote_channels(layout, runtime)
+    if channels is _UNVERIFIED:
+        channels = []
+    for channel in channels:
+        state = _object_lifecycle(channel)
+        if state == "starting":
+            _log_optional(layout, "remote channel is still starting; cannot prove drained")
+            return False
+        drain_fn = getattr(channel, "begin_drain", None) or getattr(channel, "drain", None)
+        if callable(drain_fn):
+            try:
+                try:
+                    res = drain_fn(wait=False)
+                except TypeError:
+                    res = drain_fn()
+            except Exception as exc:
+                _log_optional(layout, "remote channel drain failed: " + _safe_reason(exc))
+                return False
+            if res is False:
+                _log_optional(layout, "update commit deferred: remote channel is busy")
+                return False
+        if _channel_busy_state(channel, layout):
+            _log_optional(layout, "update commit deferred: remote channel operation is active")
+            return False
+    return True
+
+
+def _resume_control_services(layout: Layout, runtime=None) -> None:
+    services = _runtime_control_services(layout, runtime)
+    if services is _UNVERIFIED:
+        services = []
+    for service in services:
+        fn = (getattr(service, "cancel_drain", None)
+              or getattr(service, "resume_from_drain", None)
+              or getattr(service, "resume", None))
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                _log_optional(layout, "control service resume failed: " + _safe_reason(exc))
+    channels = _runtime_remote_channels(layout, runtime)
+    if channels is _UNVERIFIED:
+        channels = []
+    for channel in channels:
+        fn = (getattr(channel, "cancel_drain", None)
+              or getattr(channel, "resume_from_drain", None)
+              or getattr(channel, "resume", None))
+        if callable(fn):
+            try:
+                fn()
+            except Exception as exc:
+                _log_optional(layout, "remote channel resume failed: " + _safe_reason(exc))
+
+
+def _runtime_busy(runtime) -> bool:
+    if runtime is not None and callable(getattr(runtime, "current_lifecycle", None)):
+        try:
+            if runtime.current_lifecycle() == "starting":
+                return True
+        except Exception:
+            return True
+    pollers = _runtime_pollers(runtime)
+    if pollers is _UNVERIFIED or pollers is _PENDING:
+        return True
+    for poller in pollers:
+        if _poller_busy_state(poller) is not False:
+            return True
+    if _remote_agent_busy(None, runtime):
+        return True
+    services = _runtime_control_services(None, runtime)
+    if services is _UNVERIFIED:
+        return True
+    for service in services:
+        if _service_busy_state(service, None):
+            return True
+    channels = _runtime_remote_channels(None, runtime)
+    if channels is not _UNVERIFIED:
+        for channel in channels:
+            if _channel_busy_state(channel, None):
+                return True
+    return False
+
+
+def _set_agentpoll_draining(layout: Layout, draining: bool, runtime=None) -> None:
+    pollers = _runtime_pollers(runtime)
+    mod = None
+    if pollers is _UNVERIFIED:
+        mod, instances = _agentpoll_instances(layout)
+        if mod is None:
+            _log_optional(layout, "agentpoll drain flag skipped: runtime discovery failed")
+            targets = ()
+        else:
+            targets = (mod, *instances)
+    elif pollers is _PENDING:
+        targets = ()
+    else:
+        targets = tuple(pollers)
     fn_names = ("begin_drain", "set_draining", "drain") if draining else (
         "resume_from_drain", "cancel_drain", "end_drain", "resume", "set_draining", "undrain"
     )
-    for target in (mod, *instances):
+    for target in targets:
         applied = False
         for fn_name in fn_names:
             fn = getattr(target, fn_name, None)
@@ -605,38 +1387,95 @@ def _set_agentpoll_draining(layout: Layout, draining: bool) -> None:
                     break
                 except Exception:
                     pass
-            elif isinstance(ev, bool) or (target is not mod and hasattr(target, attr_name)):
+            elif isinstance(ev, bool) or ((mod is None or target is not mod)
+                                          and hasattr(target, attr_name)):
                 try:
                     setattr(target, attr_name, draining)
                     applied = True
                     break
                 except Exception:
                     pass
+    tracker = _remote_agent_tracker(runtime)
+    if tracker is not None:
+        if draining:
+            fn = getattr(tracker, "begin_drain", None) or getattr(tracker, "drain", None)
+            if callable(fn):
+                try:
+                    try:
+                        fn(wait=False)
+                    except TypeError:
+                        fn()
+                except Exception:
+                    pass
+        else:
+            fn = (getattr(tracker, "cancel_drain", None)
+                  or getattr(tracker, "resume_from_drain", None)
+                  or getattr(tracker, "resume", None))
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+    slot = getattr(runtime, "poller_slot", None) if runtime is not None else None
+    if isinstance(slot, dict):
+        if draining and slot.get("poller") is not None:
+            slot["lifecycle"] = "draining"
+        elif not draining and slot.get("poller") is not None:
+            slot["lifecycle"] = "running"
 
 
-def _drain_agentpoll(layout: Layout) -> bool:
-    mod, instances = _agentpoll_instances(layout)
-    if mod is None:
-        return not _queue_busy(layout)
-    _set_agentpoll_draining(layout, True)
-    for target in (*instances, mod):
-        for fn_name in ("begin_drain", "drain", "wait_drained", "wait_idle"):
+def _drain_agentpoll(layout: Layout, runtime=None) -> bool:
+    _runtime_freeze_starts(runtime, owner="drain")
+    pollers = _runtime_pollers(runtime)
+    if pollers is _PENDING:
+        _log_optional(layout, "agentpoll lifecycle is transitional; cannot prove drained")
+        return False
+    if pollers is _UNVERIFIED:
+        mod, discovered = _agentpoll_instances(layout)
+        if mod is None:
+            log_event(layout, "update commit deferred: agentpoll runtime discovery failed")
+            return False
+        pollers = [obj for obj in discovered if _is_poller_component(obj)]
+        if not pollers:
+            if runtime is not None:
+                log_event(layout, "update commit deferred: no agentpoll instance discovered; "
+                          "cannot prove drained")
+                return False
+    _set_agentpoll_draining(layout, True, runtime=runtime)
+    for target in pollers:
+        handled = False
+        for fn_name in ("begin_drain", "drain"):
             fn = getattr(target, fn_name, None)
             if not callable(fn):
                 continue
             try:
-                res = fn(wait=True) if fn_name in ("begin_drain", "drain") else fn()
-            except TypeError:
                 try:
+                    res = fn(wait=False)
+                except TypeError:
                     res = fn()
-                except Exception:
-                    return False
-            except Exception:
+            except Exception as exc:
+                log_event(layout, "agentpoll drain failed: " + _safe_reason(exc))
                 return False
             if res is False:
+                log_event(layout, f"update commit deferred: agentpoll {fn_name} returned False")
                 return False
+            handled = True
             break
-    return not _queue_busy(layout)
+        state = _poller_busy_state(target)
+        if state is True:
+            log_event(layout, "update commit deferred: agentpoll is busy")
+            return False
+        if state is None and not handled:
+            log_event(layout, "update commit deferred: agentpoll drain state could not be verified")
+            return False
+        if state is None and handled and not hasattr(target, "begin_drain") and not hasattr(target, "drain"):
+            log_event(layout, "update commit deferred: agentpoll drain state could not be verified")
+            return False
+    if not _drain_remote_agent(layout, runtime):
+        return False
+    if not _drain_control_services(layout, runtime):
+        return False
+    return not _queue_busy(layout, runtime=runtime)
 
 
 def _agentpoll_target_threads(target: object) -> list[object]:
@@ -664,12 +1503,36 @@ def _agentpoll_target_alive(target: object) -> tuple[bool, bool]:
     return True, False
 
 
-def _resume_agentpoll(layout: Layout) -> None:
-    _set_agentpoll_draining(layout, False)
-    mod, instances = _agentpoll_instances(layout)
-    if mod is None:
-        return
-    for target in (*instances, mod):
+def _resume_agentpoll(layout: Layout, runtime=None):
+    lifecycle_lock = (getattr(runtime, "restart_lock", None)
+                      if runtime is not None else None)
+    if lifecycle_lock is None:
+        return _resume_agentpoll_locked(layout, runtime=runtime)
+    with lifecycle_lock:
+        return _resume_agentpoll_locked(layout, runtime=runtime)
+
+
+def _resume_agentpoll_locked(layout: Layout, runtime=None):
+    all_restored = True
+    _runtime_unfreeze_starts(runtime, owner="drain")
+    _runtime_unfreeze_starts(runtime, owner="stop")
+    _set_agentpoll_draining(layout, False, runtime=runtime)
+    pollers = _runtime_pollers(runtime)
+    if pollers is _UNVERIFIED:
+        mod, instances = _agentpoll_instances(layout)
+        if mod is None:
+            targets = ()
+            mod_target = None
+        else:
+            targets = (*instances, mod)
+            mod_target = mod
+    elif pollers is _PENDING:
+        targets = ()
+        mod_target = None
+    else:
+        targets = tuple(pollers)
+        mod_target = None
+    for target in targets:
         stopped = False
         events = []
         for ev_name in ("stop_event", "_stop_event"):
@@ -683,7 +1546,7 @@ def _resume_agentpoll(layout: Layout) -> None:
                         pass
                 if callable(getattr(ev, "clear", None)):
                     events.append(ev)
-        if target is mod:
+        if target is mod_target:
             for ev in events:
                 try:
                     ev.clear()
@@ -728,114 +1591,171 @@ def _resume_agentpoll(layout: Layout) -> None:
                 restarted = True
                 break
         if not restarted:
+            all_restored = False
             log_event(layout, "failed to restart stopped agentpoll thread")
+    _resume_control_services(layout, runtime)
+    _resume_remote_agent(layout, runtime)
+    tracker = _remote_agent_tracker(runtime)
+    verify = getattr(tracker, "verify_running", None) if tracker is not None else None
+    if callable(verify):
+        try:
+            if not verify():
+                all_restored = False
+                log_event(layout, "remote agent did not restart during runtime resume")
+        except Exception as exc:
+            all_restored = False
+            log_event(layout, "remote agent resume verification failed: " + _safe_reason(exc))
+    slot = getattr(runtime, "poller_slot", None) if runtime is not None else None
+    if isinstance(slot, dict):
+        poller = slot.get("poller")
+        if poller is not None:
+            alive, _ = _agentpoll_target_alive(poller)
+            slot["lifecycle"] = "running" if alive else "stopped"
+            if not alive:
+                all_restored = False
+        elif slot.get("lifecycle") in ("draining", "starting"):
+            slot["lifecycle"] = "stopped"
+    return all_restored
 
 
-def _stop_and_drain_agentpoll(layout: Layout) -> bool:
-    mod, instances = _agentpoll_instances(layout)
-    if mod is None:
-        return not _queue_busy(layout)
-    _set_agentpoll_draining(layout, True)
-    for target in (*instances, mod):
+def _stop_and_drain_agentpoll(layout: Layout, runtime=None) -> bool:
+    _runtime_freeze_starts(runtime, owner="stop")
+    pollers = _runtime_pollers(runtime)
+    if pollers is _PENDING:
+        _log_optional(layout, "agentpoll lifecycle is transitional; cannot prove stopped")
+        return False
+    if pollers is _UNVERIFIED:
+        mod, discovered = _agentpoll_instances(layout)
+        if mod is None:
+            log_event(layout, "update restart aborted: agentpoll runtime discovery failed")
+            return False
+        pollers = [obj for obj in discovered if _is_poller_component(obj)]
+        if not pollers:
+            if runtime is not None:
+                log_event(layout, "update restart aborted: no agentpoll instance discovered; "
+                          "cannot prove stopped")
+                return False
+    _set_agentpoll_draining(layout, True, runtime=runtime)
+    for target in pollers:
+        state = _poller_busy_state(target)
         stop_fn = getattr(target, "stop", None)
         if not callable(stop_fn):
-            continue
+            if state is False:
+                continue
+            log_event(layout, "update restart aborted: agentpoll stop state could not be verified")
+            return False
+        if state is True:
+            try:
+                try:
+                    stop_fn(wait=False)
+                except TypeError:
+                    stop_fn()
+            except Exception:
+                pass
+            log_event(layout, "update restart aborted: agentpoll is busy")
+            return False
         try:
-            res = stop_fn(wait=True)
+            try:
+                res = stop_fn(wait=True, timeout=2.0)
+            except TypeError:
+                res = stop_fn()
         except TypeError:
-            continue
-        except Exception:
+            try:
+                res = stop_fn()
+            except Exception as exc:
+                log_event(layout, "agentpoll stop failed: " + _safe_reason(exc))
+                return False
+        except Exception as exc:
+            log_event(layout, "agentpoll stop failed: " + _safe_reason(exc))
             return False
         if res is False:
+            log_event(layout, "update restart aborted: agentpoll stop returned False")
             return False
-    return not _queue_busy(layout)
-
-
-def _agentpoll_busy(layout: Layout) -> bool:
-    try:
-        from . import agentpoll
-    except Exception:
+    if not _stop_remote_agent(layout, runtime):
         return False
-    for name in ("is_busy", "active_count"):
-        attr = getattr(agentpoll, name, None)
+    if not _drain_control_services(layout, runtime):
+        return False
+    slot = getattr(runtime, "poller_slot", None) if runtime is not None else None
+    if isinstance(slot, dict):
+        slot["lifecycle"] = "stopped"
+    return not _queue_busy(layout, runtime=runtime)
+
+
+def _agentpoll_busy(layout: Layout, runtime=None) -> bool:
+    if runtime is not None and callable(getattr(runtime, "current_lifecycle", None)):
         try:
-            val = attr() if callable(attr) else attr
-            if bool(val) if isinstance(val, bool) else (isinstance(val, int) and val > 0):
+            if runtime.current_lifecycle() == "starting":
+                _log_optional(layout, "agentpoll lifecycle is transitional; failing closed")
                 return True
         except Exception:
-            pass
-    try:
-        import gc
-        target_data = Path(layout.data).resolve()
-        cls_candidates = tuple(
-            obj for obj in vars(agentpoll).values() if isinstance(obj, type)
-        )
-        if not cls_candidates:
-            return False
-        for cls in cls_candidates:
-            for obj in gc.get_referrers(cls):
-                if not isinstance(obj, cls):
-                    continue
-                obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
-                obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
-                if obj_data is not None:
-                    try:
-                        if Path(obj_data).resolve() != target_data:
-                            continue
-                    except OSError:
-                        continue
-                for attr_name in ("is_busy", "busy", "active_count"):
-                    if not hasattr(obj, attr_name):
-                        continue
-                    attr = getattr(obj, attr_name)
-                    try:
-                        val = attr() if callable(attr) else attr
-                    except Exception:
-                        continue
-                    if isinstance(val, bool) and val:
-                        return True
-                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                        return True
-    except Exception:
-        pass
+            _log_optional(layout, "agentpoll lifecycle lookup failed; failing closed")
+            return True
+    pollers = _runtime_pollers(runtime)
+    if pollers is _PENDING:
+        _log_optional(layout, "agentpoll lifecycle is transitional; failing closed")
+        return True
+    if pollers is _UNVERIFIED:
+        mod, discovered = _agentpoll_instances(layout)
+        if mod is None:
+            log_event(layout, "agentpoll busy check unavailable; failing closed")
+            return True
+        if _module_busy_state(mod) is True:
+            return True
+        pollers = [obj for obj in discovered if _is_poller_component(obj)]
+        if not pollers:
+            if runtime is not None:
+                log_event(layout, "agentpoll discovery found no runtime instance; failing closed")
+                return True
+    for obj in pollers:
+        state = _poller_busy_state(obj)
+        if state is True:
+            return True
+        if state is None:
+            log_event(layout, "agentpoll busy state could not be verified; failing closed")
+            return True
+    if _remote_agent_busy(layout, runtime):
+        return True
     return False
 
 
-def _control_service_busy(layout: Layout) -> bool:
-    try:
-        from .remote_channel import ControlService
-    except Exception:
-        return False
-    busy = getattr(ControlService, "busy", None)
-    if busy is not None and callable(getattr(busy, "locked", None)):
-        try:
-            if busy.locked():
+def _control_service_busy(layout: Layout, runtime=None) -> bool:
+    services = _runtime_control_services(layout, runtime)
+    if services is _UNVERIFIED:
+        cls, discovered = _control_service_instances(layout)
+        if cls is None:
+            log_event(layout, "control service busy check unavailable; failing closed")
+            return True
+        class_busy = getattr(cls, "busy", None)
+        if class_busy is not None:
+            if not callable(getattr(class_busy, "locked", None)):
+                log_event(layout, "control service class busy state unverified; failing closed")
                 return True
-        except Exception:
-            pass
-    try:
-        import gc
-        target_data = Path(layout.data).resolve()
-        for obj in gc.get_referrers(ControlService):
-            if not isinstance(obj, ControlService):
-                continue
-            obj_layout = getattr(obj, "layout", None) or getattr(obj, "_layout", None)
-            obj_data = getattr(obj_layout, "data", None) if obj_layout is not None else getattr(obj, "data", None)
-            if obj_data is not None:
-                try:
-                    if Path(obj_data).resolve() != target_data:
-                        continue
-                except OSError:
-                    continue
-            inst_busy = getattr(obj, "busy", None)
-            if inst_busy is not None and callable(getattr(inst_busy, "locked", None)) and inst_busy.locked():
+            try:
+                if class_busy.locked():
+                    return True
+            except Exception as exc:
+                log_event(layout, "control service class busy check failed; failing closed: "
+                          + _safe_reason(exc))
                 return True
-    except Exception:
-        pass
+        if not discovered:
+            if runtime is not None:
+                log_event(layout, "control service discovery found no instance; failing closed")
+                return True
+            services = []
+        else:
+            services = discovered
+    for service in services:
+        if _service_busy_state(service, layout):
+            return True
+    channels = _runtime_remote_channels(layout, runtime)
+    if channels is not _UNVERIFIED:
+        for channel in channels:
+            if _channel_busy_state(channel, layout):
+                return True
     return False
 
 
-def _queue_busy(layout: Layout) -> str:
+def _queue_busy(layout: Layout, runtime=None) -> str:
     for run_dir in _run_dirs(layout):
         queue_lock = run_dir / "publish-queue.lock"
         if queue_lock.exists() and lock_is_held(queue_lock):
@@ -868,15 +1788,15 @@ def _queue_busy(layout: Layout) -> str:
                         or poll_status.get("is_busy") is True
                         or active_count > 0):
                     return "agentpoll is executing a command"
-    if _agentpoll_busy(layout):
-        return "agentpoll is executing a command"
-    if _control_service_busy(layout):
-        return "remote control service is busy"
+    if _agentpoll_busy(layout, runtime=runtime):
+        return "agentpoll is executing a command or could not be verified"
+    if _control_service_busy(layout, runtime=runtime):
+        return "remote control service is busy or could not be verified"
     return ""
 
 
-def idle_verdict(layout: Layout) -> dict:
-    reason = _queue_busy(layout)
+def idle_verdict(layout: Layout, runtime=None) -> dict:
+    reason = _queue_busy(layout, runtime=runtime)
     return {"idle": not reason, "reason": reason}
 
 
@@ -1729,12 +2649,32 @@ def _default_agent_env(program: Path, data: Path) -> dict:
     }
 
 
+def _runtime_recover_after_update(layout: Layout, runtime=None) -> bool:
+    recover_fn = (getattr(runtime, "recover_after_update", None)
+                  if runtime is not None else None)
+    if callable(recover_fn):
+        try:
+            return bool(recover_fn(layout, owner="update"))
+        except Exception as exc:
+            _log_optional(layout, "update runtime recovery failed: " + _safe_reason(exc))
+            return False
+    if runtime is not None and callable(getattr(runtime, "end_update", None)):
+        try:
+            runtime.end_update("update")
+        except Exception as exc:
+            _log_optional(layout, "update runtime unfreeze failed: " + _safe_reason(exc))
+            return False
+        return bool(_resume_agentpoll(layout, runtime=runtime))
+    _runtime_unfreeze_starts(runtime, owner="update")
+    return bool(_resume_agentpoll(layout, runtime=runtime))
+
+
 def run_update(layout: Layout, *, manifest_url: str | None = None,
                current_version: str | None = None, public_key: bytes | None = None,
                shutdown=None, health_url: str | None = None,
                agent_command: list | None = None, agent_env: dict | None = None,
                config: dict | None = None, logger=None, old_pid: int | None = None,
-               sleep=time.sleep) -> dict:
+               sleep=time.sleep, runtime=None) -> dict:
     """One update attempt owned by the running agent.
 
     Returns before the replacement happens.  ``shutdown`` must stop the normal
@@ -1757,10 +2697,16 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
     if not lock.acquire():
         return {"status": "busy"}
     draining_entered = False
+    update_frozen = False
     supervisor = None
     handoff_complete = False
     try:
-        idle = idle_verdict(layout)
+        if runtime is not None and callable(getattr(runtime, "begin_update", None)):
+            runtime.begin_update("update")
+        else:
+            _runtime_freeze_starts(runtime, owner="update")
+        update_frozen = True
+        idle = idle_verdict(layout, runtime=runtime)
         if not idle["idle"]:
             log_event(layout, "update deferred: " + idle["reason"])
             return {"status": "deferred", "reason": idle["reason"]}
@@ -1800,11 +2746,9 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
         stage = update_dir(layout) / f"stage-{target}"
         staged = stage_patch(zip_path, verdict["files"], stage)
         draining_entered = True
-        _set_agentpoll_draining(layout, True)
-        idle = idle_verdict(layout)
+        _set_agentpoll_draining(layout, True, runtime=runtime)
+        idle = idle_verdict(layout, runtime=runtime)
         if not idle["idle"]:
-            _resume_agentpoll(layout)
-            draining_entered = False
             log_event(layout, "update commit deferred: " + idle["reason"])
             write_status(layout, "idle", version=current)
             return {"status": "deferred", "reason": idle["reason"]}
@@ -1833,10 +2777,8 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
             "created_at": _now_iso(),
             "journal_path": str(update_dir(layout) / "transaction.json"),
         }
-        if not _drain_agentpoll(layout):
-            reason = _queue_busy(layout) or "agentpoll did not finish draining"
-            _resume_agentpoll(layout)
-            draining_entered = False
+        if not _drain_agentpoll(layout, runtime=runtime):
+            reason = _queue_busy(layout, runtime=runtime) or "agentpoll did not finish draining"
             log_event(layout, "update commit deferred: " + reason)
             write_status(layout, "idle", version=current)
             return {"status": "deferred", "reason": reason}
@@ -1855,11 +2797,9 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
             raise UpdateError("supervisor did not become ready")
         if supervisor.poll() is not None:
             raise UpdateError(f"supervisor exited before handoff ({supervisor.returncode})")
-        if not _drain_agentpoll(layout):
+        if not _drain_agentpoll(layout, runtime=runtime):
             _stop_process(supervisor)
-            reason = _queue_busy(layout) or "agentpoll did not finish draining"
-            _resume_agentpoll(layout)
-            draining_entered = False
+            reason = _queue_busy(layout, runtime=runtime) or "agentpoll did not finish draining"
             log_event(layout, "update restart aborted: " + reason)
             write_status(layout, "idle", version=current)
             return {"status": "deferred", "reason": reason}
@@ -1868,17 +2808,13 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
         if callable(shutdown):
             if shutdown() is False:
                 _stop_process(supervisor)
-                _resume_agentpoll(layout)
-                draining_entered = False
                 reason = "agent shutdown/drain returned False"
                 log_event(layout, "update restart aborted: " + reason)
                 write_status(layout, "idle", version=current)
                 return {"status": "deferred", "reason": reason}
-        if not _stop_and_drain_agentpoll(layout):
+        if not _stop_and_drain_agentpoll(layout, runtime=runtime):
             _stop_process(supervisor)
-            _resume_agentpoll(layout)
-            draining_entered = False
-            reason = _queue_busy(layout) or "agentpoll did not stop"
+            reason = _queue_busy(layout, runtime=runtime) or "agentpoll did not stop"
             log_event(layout, "update restart aborted: " + reason)
             write_status(layout, "idle", version=current)
             return {"status": "deferred", "reason": reason}
@@ -1896,8 +2832,12 @@ def run_update(layout: Layout, *, manifest_url: str | None = None,
         write_status(layout, "failed", version=current, detail=reason)
         return {"status": "failed", "reason": reason}
     finally:
-        if draining_entered and not handoff_complete:
-            _resume_agentpoll(layout)
+        if (update_frozen or draining_entered) and not handoff_complete:
+            try:
+                if not _runtime_recover_after_update(layout, runtime):
+                    _log_optional(layout, "update runtime recovery incomplete")
+            except Exception as exc:
+                _log_optional(layout, "update runtime recovery failed: " + _safe_reason(exc))
         lock.release()
 
 
@@ -1960,12 +2900,13 @@ class UpdateLoop(threading.Thread):
     """Periodic idle-time checker owned by the resident agent."""
 
     def __init__(self, layout: Layout, *, health_url: str, shutdown,
-                 logger=None):
+                 logger=None, runtime=None):
         super().__init__(daemon=True, name="winport-update")
         self.layout = layout
         self.health_url = health_url
         self.shutdown = shutdown
         self.logger = logger
+        self.runtime = runtime
         self.stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -1986,7 +2927,8 @@ class UpdateLoop(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 result = run_update(self.layout, health_url=self.health_url,
-                                    shutdown=self.shutdown, logger=self.logger)
+                                    shutdown=self.shutdown, logger=self.logger,
+                                    runtime=self.runtime)
                 if result.get("status") == "restarting":
                     return
             except Exception:                 # never kill the heartbeat

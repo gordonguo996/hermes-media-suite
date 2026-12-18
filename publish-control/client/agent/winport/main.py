@@ -217,7 +217,7 @@ def _single_root_for(layout, customer_id) -> bool:
     return True
 
 
-def _start_agentpoll(layout, logger, *, start_remote=True):
+def _start_agentpoll(layout, logger, *, start_remote=True, runtime=None):
     """Start the control-plane poller as part of the normal startup chain.
 
     The poller is disabled when no CUSTOMER_TOKEN is configured (the legacy
@@ -227,6 +227,12 @@ def _start_agentpoll(layout, logger, *, start_remote=True):
     state is written to run/agentpoll-status.json so a silent non-running
     poller is observable.
     """
+    if runtime is not None and callable(getattr(runtime, "starts_allowed", None)):
+        if not runtime.starts_allowed("poller"):
+            logger.warning("agentpoll start deferred: runtime start is frozen")
+            _write_agentpoll_marker(layout, logger, state="deferred",
+                                    reason="runtime start is frozen during update")
+            return None
     try:
         from .agentpoll import AgentConfig, AgentPoller, write_status
     except Exception as exc:  # noqa: BLE001 - import must not kill the panel
@@ -319,7 +325,7 @@ def _start_agentpoll(layout, logger, *, start_remote=True):
     if start_remote:
         try:
             from .remote_agent import start_remote_agent
-            start_remote_agent(config, logger=logger)
+            start_remote_agent(config, logger=logger, runtime=runtime)
         except Exception as exc:  # noqa: BLE001 - panel keeps working
             logger.warning("remote agent unavailable: %s", exc)
     return poller
@@ -389,53 +395,97 @@ def _resume_poller_from_drain(poller, layout, logger, poller_slot=None,
     return restarted
 
 
-def _restart_agentpoll(layout, logger, poller_slot, start_poller=None):
+def _restart_agentpoll(layout, logger, poller_slot, start_poller=None,
+                       runtime=None):
     """Stop the active poller, then start a fresh one from control.json.
 
     The panel calls this after a successful re-provision.  The old poller keeps
     the old token in memory, so a file write alone cannot make the new token
     take effect.  Every failure is returned and written as a visible error.
     """
+    from contextlib import ExitStack
+
     def _default_start(layout_arg, logger_arg):
         # Always bring the operator channel up with the poller.  It used to be
         # skipped here to avoid duplicate threads, which left brand-new
         # installs unable to collect material lists after activation;
         # start_remote_agent is idempotent now, so pass start_remote=True.
-        return _start_agentpoll(layout_arg, logger_arg, start_remote=True)
+        if runtime is None:
+            return _start_agentpoll(layout_arg, logger_arg, start_remote=True)
+        return _start_agentpoll(layout_arg, logger_arg, start_remote=True,
+                                runtime=runtime)
 
-    with _AGENTPOLL_RESTART_LOCK:
+    runtime_lock = getattr(runtime, "restart_lock", None) if runtime is not None else None
+    with ExitStack() as stack:
+        if runtime_lock is not None and runtime_lock is not _AGENTPOLL_RESTART_LOCK:
+            stack.enter_context(runtime_lock)
+        stack.enter_context(_AGENTPOLL_RESTART_LOCK)
+        if (runtime is not None
+                and callable(getattr(runtime, "starts_allowed", None))
+                and not runtime.starts_allowed("poller")):
+            reason = "升级期间已冻结接入服务重启"
+            logger.warning("agentpoll restart deferred: runtime start is frozen")
+            return {"ok": False, "reason": reason}
         old = poller_slot.get("poller")
         if start_poller is None:
             # Keep an existing remote-agent thread instead of starting a
             # duplicate; when no poller existed yet, this is the first start.
-            start_poller = (_default_start if old is not None
-                            else _start_agentpoll)
+            if runtime is not None:
+                start_poller = _default_start
+            else:
+                start_poller = (_default_start if old is not None
+                                else _start_agentpoll)
+
+        def _restore_old_poller():
+            try:
+                _resume_poller_from_drain(old, layout, logger, poller_slot,
+                                          start_poller=_default_start)
+            except Exception as resume_exc:  # noqa: BLE001
+                logger.error("failed to resume old agentpoll: %s", resume_exc)
+            current = poller_slot.get("poller")
+            if current is not None and _poller_alive(current):
+                poller_slot["lifecycle"] = "running"
+            else:
+                poller_slot["lifecycle"] = "stopped"
+
+        poller_slot["lifecycle"] = "starting"
         if old is not None:
             try:
                 drained = _drain_and_stop_poller(old, 5.0)
             except Exception as exc:  # noqa: BLE001 - report, never silent
-                _resume_poller_from_drain(old, layout, logger, poller_slot,
-                                          start_poller=_default_start)
+                _restore_old_poller()
                 reason = f"停止旧接入服务失败：{type(exc).__name__}: {exc}"
                 _write_control_status(layout, logger, "error", reason)
                 return {"ok": False, "reason": reason}
             if not drained:
-                _resume_poller_from_drain(old, layout, logger, poller_slot,
-                                          start_poller=_default_start)
+                _restore_old_poller()
                 reason = "旧接入服务仍有进行中的任务未排空，暂不切换实例"
                 logger.warning("agentpoll restart deferred: old poller did not drain")
                 _write_control_status(layout, logger, "error", reason)
                 return {"ok": False, "reason": reason}
         poller_slot["poller"] = None
-        new_poller = start_poller(layout, logger)
+        poller_slot["lifecycle"] = "starting"
+        try:
+            new_poller = start_poller(layout, logger)
+        except Exception as exc:  # noqa: BLE001 - keep instance state truthful
+            poller_slot["poller"] = None
+            poller_slot["lifecycle"] = "stopped"
+            reason = f"接入服务重启失败：{type(exc).__name__}: {exc}"
+            logger.error(reason)
+            _write_control_status(layout, logger, "error", reason)
+            return {"ok": False, "reason": reason}
         if new_poller is None:
             marker = _agentpoll_marker(layout)
+            poller_slot["lifecycle"] = ("disabled"
+                                        if str(marker.get("state") or "") == "disabled"
+                                        else "stopped")
             detail = str(marker.get("reason") or marker.get("last_error")
                          or marker.get("state") or "未返回可用接入服务")
             reason = f"接入服务未能重新启动：{detail}"
             _write_control_status(layout, logger, "error", reason)
             return {"ok": False, "reason": reason}
         poller_slot["poller"] = new_poller
+        poller_slot["lifecycle"] = "running"
     logger.info("agentpoll restarted with the current control.json token")
     return {"ok": True, "reason": "接入服务已重启"}
 
@@ -483,7 +533,8 @@ def _valid_control_file(layout):
     return None
 
 
-def _control_recheck_once(layout, logger, poller_slot, stop_event=None):
+def _control_recheck_once(layout, logger, poller_slot, stop_event=None,
+                          runtime=None):
     """Try agentpoll startup once when a valid control.json has appeared."""
     found = _valid_control_file(layout)
     if found is None:
@@ -491,24 +542,62 @@ def _control_recheck_once(layout, logger, poller_slot, stop_event=None):
     candidate, _data = found
     logger.info("control.json ready at %s; retrying agentpoll startup",
                 candidate)
-    with _AGENTPOLL_RESTART_LOCK:
+    from contextlib import ExitStack
+
+    runtime_lock = getattr(runtime, "restart_lock", None) if runtime is not None else None
+    with ExitStack() as stack:
+        if runtime_lock is not None and runtime_lock is not _AGENTPOLL_RESTART_LOCK:
+            stack.enter_context(runtime_lock)
+        stack.enter_context(_AGENTPOLL_RESTART_LOCK)
+        if (runtime is not None
+                and callable(getattr(runtime, "starts_allowed", None))
+                and not runtime.starts_allowed("poller")):
+            logger.info("control recheck deferred: runtime start is frozen")
+            return "frozen"
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
         # A panel-triggered restart may have already installed a poller with
         # the new token.  Never create a second one from the recheck thread.
         if poller_slot.get("poller") is not None:
             return "started"
-        poller = _start_agentpoll(layout, logger)
+        slot_lifecycle = poller_slot.get("lifecycle")
+        if slot_lifecycle in ("starting", "running", "draining"):
+            return slot_lifecycle
+        previous_lifecycle = poller_slot.get("lifecycle")
+        poller_slot["lifecycle"] = "starting"
+        try:
+            if runtime is None:
+                poller = _start_agentpoll(layout, logger)
+            else:
+                poller = _start_agentpoll(layout, logger, runtime=runtime)
+        except Exception as exc:  # noqa: BLE001 - keep retrying safely
+            poller_slot["lifecycle"] = "stopped"
+            logger.error("agentpoll retry start failed: %s", exc)
+            return "retry"
         if poller is not None:
             if stop_event is not None and stop_event.is_set():
                 try:
                     poller.stop(wait=True)
                 except TypeError:
                     poller.stop()
+                try:
+                    from . import remote_agent as _remote_agent_runtime
+                    _remote_agent_runtime.begin_drain(wait=False)
+                    _remote_agent_runtime.stop(wait=True, timeout=2.0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("remote agent cleanup after recheck stop failed: %s", exc)
+                poller_slot["lifecycle"] = "stopped"
                 return "stopped"
             poller_slot["poller"] = poller
+            poller_slot["lifecycle"] = "running"
             return "started"
         marker = _agentpoll_marker(layout)
         state = str(marker.get("state") or "")
         detail = str(marker.get("last_error") or marker.get("reason") or "")
+        poller_slot["lifecycle"] = ("disabled" if state == "disabled"
+                                    else previous_lifecycle
+                                    if previous_lifecycle in ("disabled",)
+                                    else "stopped")
         if _is_auth_failure(state, detail):
             logger.error("agentpoll retry stopped after explicit auth failure: %s",
                          detail or state)
@@ -518,7 +607,7 @@ def _control_recheck_once(layout, logger, poller_slot, stop_event=None):
 
 
 def _control_recheck_loop(layout, logger, stop_event, poller_slot,
-                          interval=None, max_seconds=None):
+                          interval=None, max_seconds=None, runtime=None):
     """Wait for a late control.json without a tight loop or blocking startup."""
     if interval is None:
         interval = CONTROL_RECHECK_INTERVAL
@@ -527,7 +616,7 @@ def _control_recheck_loop(layout, logger, stop_event, poller_slot,
     deadline = time.monotonic() + max(0.0, float(max_seconds))
     while not stop_event.wait(interval):
         outcome = _control_recheck_once(layout, logger, poller_slot,
-                                        stop_event=stop_event)
+                                        stop_event=stop_event, runtime=runtime)
         if outcome in ("started", "stopped", "auth_failed"):
             return
         if time.monotonic() >= deadline:
@@ -605,51 +694,136 @@ def _run_agent(layout, logger, args) -> int:
     threading.Thread(target=_approval_service_loop, daemon=True,
                      name="approval-service").start()
 
-    # Multitenant control-plane poller.  It is part of the normal startup
-    # chain when CUSTOMER_TOKEN is configured; otherwise a disabled marker is
-    # written so the missing layer is visible instead of silently absent.
+    # One runtime owner for every acceptor: the control-plane poller, the
+    # independent operator remote-agent loop, and the relay ControlService.
+    # The shared restart lock keeps panel restarts, late control.json checks
+    # and update freezes from interleaving.
+    remote = None
+    if not args.once:
+        try:
+            from .remote_channel import RemoteChannel
+            remote = RemoteChannel(layout)
+        except Exception as exc:
+            logger.error("remote channel setup failed: %s", exc)
+
+    def _control_service():
+        if remote is None:
+            return None
+        lock = getattr(remote, "lifecycle", None)
+        if lock is not None:
+            with lock:
+                return getattr(remote, "service", None)
+        return getattr(remote, "service", None)
+
+    from . import remote_agent as remote_agent_runtime
+    from .updater import RuntimeCoordinator
+
     agentpoll = None
-    agentpoll_slot = {"poller": None}
+    agentpoll_slot = {"poller": None, "lifecycle": "starting"}
+    runtime = RuntimeCoordinator(
+        poller_slot=agentpoll_slot,
+        control_service_getter=_control_service,
+        remote_channel_getter=lambda: remote,
+        remote_agent=remote_agent_runtime,
+        restart_lock=_AGENTPOLL_RESTART_LOCK,
+    )
+
+    def _start_poller_with_runtime(layout_arg, logger_arg):
+        return _start_agentpoll(layout_arg, logger_arg, start_remote=True,
+                                runtime=runtime)
+
     control_recheck_stop = threading.Event()
     if not args.once:
-        agentpoll = _start_agentpoll(layout, logger)
+        # Multitenant control-plane poller.  It is part of the normal startup
+        # chain when CUSTOMER_TOKEN is configured; otherwise a disabled marker
+        # is written so the missing layer is visible instead of silently absent.
+        agentpoll = _start_agentpoll(layout, logger, runtime=runtime)
         agentpoll_slot["poller"] = agentpoll
-        if agentpoll is None and _agentpoll_marker_state(layout) == "disabled":
+        if agentpoll is not None:
+            agentpoll_slot["lifecycle"] = "running"
+        elif _agentpoll_marker_state(layout) == "disabled":
+            agentpoll_slot["lifecycle"] = "disabled"
             logger.info("agentpoll disabled at startup; rechecking control.json "
                         "every %.0fs", CONTROL_RECHECK_INTERVAL)
             threading.Thread(
                 target=_control_recheck_loop,
                 args=(layout, logger, control_recheck_stop, agentpoll_slot),
+                kwargs={"runtime": runtime},
                 name="control-recheck", daemon=True).start()
+        else:
+            agentpoll_slot["lifecycle"] = "stopped"
+    else:
+        agentpoll_slot["lifecycle"] = "disabled"
 
     def _stop_agentpoll(timeout=30.0) -> bool:
         nonlocal agentpoll
         with _AGENTPOLL_RESTART_LOCK:
             poller = agentpoll_slot.get("poller")
-        if poller is None:
+
+            def _stop_remote_agent():
+                try:
+                    remote_agent_runtime.begin_drain(wait=False)
+                    if remote_agent_runtime.is_busy():
+                        remote_agent_runtime.cancel_drain()
+                        logger.warning(
+                            "agentpoll stop deferred: remote agent operation active")
+                        return False
+                    if not remote_agent_runtime.stop(wait=True, timeout=2.0):
+                        remote_agent_runtime.cancel_drain()
+                        logger.warning(
+                            "agentpoll stop deferred: remote agent did not stop")
+                        return False
+                    return True
+                except Exception as exc:
+                    logger.error("remote agent stop failed: %s", exc)
+                    try:
+                        remote_agent_runtime.cancel_drain()
+                    except Exception:
+                        pass
+                    return False
+
+            def _resume_poller():
+                nonlocal agentpoll
+                try:
+                    agentpoll = _resume_poller_from_drain(
+                        poller, layout, logger, agentpoll_slot,
+                        start_poller=_start_poller_with_runtime)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("failed to resume agentpoll after stop abort: %s", exc)
+                current = agentpoll_slot.get("poller")
+                if current is not None and _poller_alive(current):
+                    agentpoll_slot["lifecycle"] = "running"
+                else:
+                    agentpoll_slot["lifecycle"] = "stopped"
+
+            if poller is None:
+                if not _stop_remote_agent():
+                    return False
+                control_recheck_stop.set()
+                if agentpoll_slot.get("poller") is None:
+                    if agentpoll_slot.get("lifecycle") != "disabled":
+                        agentpoll_slot["lifecycle"] = "stopped"
+                agentpoll = None
+                return True
+            try:
+                drained = _drain_and_stop_poller(poller, timeout)
+            except Exception:
+                _resume_poller()
+                raise
+            if not drained:
+                logger.warning("agentpoll drain timed out (%.1fs); aborting exit/update",
+                               timeout)
+                _resume_poller()
+                return False
+            if not _stop_remote_agent():
+                _resume_poller()
+                return False
             control_recheck_stop.set()
-            agentpoll = None
-            return True
-        try:
-            drained = _drain_and_stop_poller(poller, timeout)
-        except Exception:
-            with _AGENTPOLL_RESTART_LOCK:
-                agentpoll = _resume_poller_from_drain(
-                    poller, layout, logger, agentpoll_slot)
-            raise
-        if not drained:
-            logger.warning("agentpoll drain timed out (%.1fs); aborting exit/update",
-                           timeout)
-            with _AGENTPOLL_RESTART_LOCK:
-                agentpoll = _resume_poller_from_drain(
-                    poller, layout, logger, agentpoll_slot)
-            return False
-        control_recheck_stop.set()
-        with _AGENTPOLL_RESTART_LOCK:
             if agentpoll_slot.get("poller") is poller:
                 agentpoll_slot["poller"] = None
-        agentpoll = None
-        return True
+            agentpoll_slot["lifecycle"] = "stopped"
+            agentpoll = None
+            return True
 
     def _request_shutdown():
         if not _stop_agentpoll():
@@ -659,7 +833,7 @@ def _run_agent(layout, logger, args) -> int:
         return True
 
     def _restart_for_panel():
-        return _restart_agentpoll(layout, logger, agentpoll_slot)
+        return _restart_agentpoll(layout, logger, agentpoll_slot, runtime=runtime)
 
     # Local control panel: the customer's "status lights" screen + login entry.
     # Loopback only.  1.2.5 (GPT review item 8): if it cannot bind we do NOT
@@ -669,13 +843,6 @@ def _run_agent(layout, logger, args) -> int:
     panel_url = None
     panel_error = None
     panel_port = None
-    remote = None
-    if not args.once:
-        try:
-            from .remote_channel import RemoteChannel
-            remote = RemoteChannel(layout)
-        except Exception as exc:
-            logger.error("remote channel setup failed: %s", exc)
     # 1.2.5 round-11 (GPT review item 8-C): a per-launch random instance token.
     # It is written into run\agent-ready.json and echoed by the panel's /healthz
     # endpoint, so the launcher proves the live loopback panel really belongs to
@@ -869,11 +1036,13 @@ def _run_agent(layout, logger, args) -> int:
         if not args.once and panel_ok and not cleanup_started:
             try:
                 from .updater import UpdateLoop
+
                 update_loop = UpdateLoop(
                     layout,
                     health_url=panel_url.rstrip("/") + "/healthz",
                     shutdown=_request_shutdown,
                     logger=logger,
+                    runtime=runtime,
                 )
                 update_loop.start()
             except Exception as exc:

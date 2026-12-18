@@ -164,7 +164,11 @@ def sched_env(bot_module, tmp_path, monkeypatch):
     dispatch_calls = []
     enqueued = []
 
-    monkeypatch.setattr(bot_module, "reply", lambda *a, **k: replies.append((a, k)))
+    def _ack_reply(*a, **k):
+        replies.append((a, k))
+        return SimpleNamespace(success=lambda: True)
+
+    monkeypatch.setattr(bot_module, "reply", _ack_reply)
     monkeypatch.setattr(
         bot_module, "lookup_customer",
         lambda chat_id, **_kw: lookups.append(chat_id) or {"customer_id": CUSTOMER_ID})

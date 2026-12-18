@@ -635,6 +635,11 @@ def execute(body, cancel=None, lifecycle=None, processes=None, cwd=None):
             'truncated': len(stdout) > LIMIT or len(stderr) > LIMIT}
 
 
+class _LifecycleStr(str):
+    def __call__(self):
+        return str(self)
+
+
 class ControlService:
     def __init__(self, layout, logger):
         self.layout, self.logger = layout, logger
@@ -643,10 +648,88 @@ class ControlService:
         self.cancel = threading.Event()
         self.busy = threading.Lock()
         self.lifecycle = threading.RLock()
+        self._state_cond = threading.Condition(self.lifecycle)
+        self._active_dispatches = 0
+        self._lifecycle_state = 'disabled'
+        self.draining = False
+        self._pre_drain_state = None
         self.processes = set()
         self.connections = set()
         self.server = None
         self.secret = layout.data / 'remote-channel' / 'session.json'
+
+    @property
+    def lifecycle_state(self):
+        with self._state_cond:
+            return _LifecycleStr(self._lifecycle_state)
+
+    @property
+    def state(self):
+        return self.lifecycle_state
+
+    def _set_lifecycle(self, state):
+        with self._state_cond:
+            self._lifecycle_state = state
+            self._state_cond.notify_all()
+
+    def _notify_idle(self):
+        with self._state_cond:
+            self._state_cond.notify_all()
+
+    def is_busy(self):
+        with self._state_cond:
+            if self._active_dispatches > 0:
+                return True
+        try:
+            return bool(self.busy.locked())
+        except Exception:
+            return True
+
+    def wait_idle(self, timeout=None):
+        deadline = (time.monotonic() + max(0.0, float(timeout))
+                    if timeout is not None else None)
+        with self._state_cond:
+            while self._active_dispatches > 0 or self.busy.locked():
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._state_cond.wait(timeout=min(remaining, 0.1))
+                else:
+                    self._state_cond.wait(timeout=0.1)
+            return True
+
+    def begin_drain(self, wait=False, timeout=30.0):
+        with self._state_cond:
+            if not self.draining:
+                self._pre_drain_state = self._lifecycle_state
+            self.draining = True
+            if not self.cancel.is_set():
+                self._lifecycle_state = 'draining'
+            self._state_cond.notify_all()
+        if wait:
+            return self.wait_idle(timeout=timeout)
+        return not self.is_busy()
+
+    drain = begin_drain
+
+    def cancel_drain(self):
+        with self._state_cond:
+            if self.cancel.is_set() or not self.draining:
+                return
+            self.draining = False
+            previous = self._pre_drain_state
+            self._pre_drain_state = None
+            if previous in ('disabled', 'stopped') and self.server is None:
+                self._lifecycle_state = previous
+            elif self.server is not None:
+                self._lifecycle_state = 'running'
+            elif self._lifecycle_state == 'draining':
+                self._lifecycle_state = 'stopped'
+            self._state_cond.notify_all()
+
+    resume_from_drain = cancel_drain
+    resume = cancel_drain
 
 
     @staticmethod
@@ -695,6 +778,17 @@ class ControlService:
         ControlService._write_private_token(path, token)
         return token
     def dispatch(self, operation, body):
+        with self._state_cond:
+            self.check_running()
+            self._active_dispatches += 1
+        try:
+            return self._dispatch(operation, body)
+        finally:
+            with self._state_cond:
+                self._active_dispatches = max(0, self._active_dispatches - 1)
+                self._state_cond.notify_all()
+
+    def _dispatch(self, operation, body):
         with self.lifecycle:
             self.check_running()
         if operation == 'healthz':
@@ -779,9 +873,17 @@ class ControlService:
     def check_running(self):
         if self.cancel.is_set():
             raise PermissionError('channel stopping')
+        if self.draining:
+            raise PermissionError('channel draining')
 
     def start(self):
         owner = self
+        with self._state_cond:
+            if self.cancel.is_set():
+                raise PermissionError('channel stopped')
+            if self.draining:
+                raise PermissionError('channel draining')
+            self._lifecycle_state = 'starting'
 
         class Server(ThreadingHTTPServer):
             daemon_threads = False
@@ -789,7 +891,7 @@ class ControlService:
 
             def process_request(self, request, address):
                 with owner.lifecycle:
-                    if owner.cancel.is_set():
+                    if owner.cancel.is_set() or owner.draining:
                         self.shutdown_request(request)
                         return
                     owner.connections.add(request)
@@ -838,8 +940,9 @@ class ControlService:
                     owner.logger.warning('authentication rejected')
                     self.reply(401, {'error': 'unauthorized'})
                     return
-                if owner.cancel.is_set():
-                    self.reply(503, {'error': 'channel stopping'})
+                if owner.cancel.is_set() or owner.draining:
+                    self.reply(503, {'error': 'channel stopping' if owner.cancel.is_set()
+                                     else 'channel draining'})
                     return
                 if self.command != 'POST' and op not in ('info', 'healthz'):
                     self.reply(405, {'error': 'POST required'})
@@ -848,6 +951,10 @@ class ControlService:
                     self.reply(429, {'error': 'operation in progress'})
                     return
                 try:
+                    if owner.cancel.is_set() or owner.draining:
+                        self.reply(503, {'error': 'channel stopping' if owner.cancel.is_set()
+                                         else 'channel draining'})
+                        return
                     if self.headers.get('Transfer-Encoding'):
                         raise ValueError('chunked requests unsupported')
                     size = int(self.headers.get('Content-Length', '0'))
@@ -873,6 +980,7 @@ class ControlService:
                     self.reply(500, {'error': 'operation failed; see remote-channel.log'})
                 finally:
                     owner.busy.release()
+                    owner._notify_idle()
 
         private_directory(self.secret.parent)
         # Remove old file, avoiding inherited permissions on an existing token.
@@ -892,11 +1000,19 @@ class ControlService:
             self.server.server_close()
             self.server = None
             self.secret.unlink(missing_ok=True)
+            self._set_lifecycle('stopped')
             raise
+        self._set_lifecycle('running')
         self.logger.info('control service started on loopback port %s', self.server.server_port)
         return self.server.server_port
 
     def stop(self):
+        with self._state_cond:
+            self.draining = True
+            self._pre_drain_state = None
+            if not self.cancel.is_set():
+                self._lifecycle_state = 'draining'
+            self._state_cond.notify_all()
         with self.lifecycle:
             self.cancel.set()
             for connection in tuple(self.connections):
@@ -913,6 +1029,7 @@ class ControlService:
                 tree.close()
                 self.processes.remove(tree)
         self.secret.unlink(missing_ok=True)
+        self._set_lifecycle('stopped')
         self.logger.info('control service stopped')
 
 
@@ -1070,8 +1187,132 @@ class RemoteChannel:
         self.port_is_legacy = False
         self.early_failures = 0
         self.status = 'starting'
+        self.draining = False
+        self._pre_drain_status = None
         self._unprovisioned_notice = False
         self.lifecycle = threading.RLock()
+        self._state_cond = threading.Condition(self.lifecycle)
+
+    @property
+    def lifecycle_state(self):
+        with self._state_cond:
+            if self.stopped.is_set() or self.status == 'stopped':
+                return _LifecycleStr('stopped')
+            if self.draining or self.status == 'draining':
+                return _LifecycleStr('draining')
+            status = self.status
+            if status in ('disabled', 'unprovisioned', 'unsupported'):
+                return _LifecycleStr('disabled')
+            if status in ('starting', 'connecting', 'reconnecting'):
+                return _LifecycleStr('starting')
+            if status == 'active':
+                return _LifecycleStr('running')
+            return _LifecycleStr('stopped')
+
+    @property
+    def state(self):
+        return self.lifecycle_state
+
+    def is_busy(self):
+        with self._state_cond:
+            service = self.service
+        if service is None:
+            return False
+        is_busy = getattr(service, 'is_busy', None)
+        if callable(is_busy):
+            try:
+                return bool(is_busy())
+            except Exception:
+                return True
+        busy = getattr(service, 'busy', None)
+        if busy is not None and callable(getattr(busy, 'locked', None)):
+            try:
+                return bool(busy.locked())
+            except Exception:
+                return True
+        return True
+
+    def wait_idle(self, timeout=None):
+        deadline = (time.monotonic() + max(0.0, float(timeout))
+                    if timeout is not None else None)
+        while True:
+            with self._state_cond:
+                service = self.service
+            if service is None:
+                return True
+            wait_fn = getattr(service, 'wait_idle', None)
+            remaining = (max(0.0, deadline - time.monotonic())
+                         if deadline is not None else None)
+            if callable(wait_fn):
+                try:
+                    if wait_fn(timeout=remaining):
+                        return True
+                except TypeError:
+                    if wait_fn():
+                        return True
+                except Exception:
+                    return False
+            elif not self.is_busy():
+                return True
+            if remaining is not None and remaining <= 0:
+                return not self.is_busy()
+            # wait-ok: poll
+            time.sleep(0.01)
+
+    def begin_drain(self, wait=False, timeout=30.0):
+        with self._state_cond:
+            if not self.draining:
+                self._pre_drain_status = self.status
+            self.draining = True
+            if not self.stopped.is_set():
+                self.status = 'draining'
+            service = self.service
+            self._state_cond.notify_all()
+        if service is not None:
+            drain_fn = getattr(service, 'begin_drain', None) or getattr(service, 'drain', None)
+            if callable(drain_fn):
+                try:
+                    drain_fn(wait=False)
+                except TypeError:
+                    drain_fn()
+                except Exception:
+                    return False
+            else:
+                try:
+                    service.draining = True
+                except Exception:
+                    return False
+        if wait:
+            return self.wait_idle(timeout=timeout)
+        return not self.is_busy()
+
+    drain = begin_drain
+
+    def cancel_drain(self):
+        with self._state_cond:
+            if self.stopped.is_set() or not self.draining:
+                return
+            self.draining = False
+            if self._pre_drain_status and self._pre_drain_status != 'draining':
+                self.status = self._pre_drain_status
+            elif self.proc is not None:
+                self.status = 'active'
+            else:
+                self.status = 'starting'
+            self._pre_drain_status = None
+            service = self.service
+            self._state_cond.notify_all()
+        if service is not None:
+            resume_fn = (getattr(service, 'cancel_drain', None)
+                         or getattr(service, 'resume_from_drain', None))
+            if callable(resume_fn):
+                try:
+                    resume_fn()
+                except Exception:
+                    pass
+
+    resume_from_drain = cancel_drain
+    resume = cancel_drain
 
     def _choose_relay_port(self):
         if self.relay_port is None:
@@ -1086,8 +1327,13 @@ class RemoteChannel:
         return self.relay_port
 
     def start(self):
+        with self._state_cond:
+            if self.stopped.is_set() or self.draining:
+                return False
+            self.status = 'starting'
         self.thread = threading.Thread(target=self.run, daemon=True, name='remote-channel')
         self.thread.start()
+        return True
 
     def enabled(self):
         value = load_settings(self.layout.settings_file).get('remote_channel', {})
@@ -1131,7 +1377,16 @@ class RemoteChannel:
 
     def stop_now(self):
         """Disable assistance immediately: drop SSH, the HTTP API and secrets."""
+        with self._state_cond:
+            self.draining = True
+            if not self.stopped.is_set():
+                self.status = 'draining'
+            self._state_cond.notify_all()
         self._teardown(clear_secrets=True)
+        with self._state_cond:
+            self.draining = False
+            self.status = 'disabled'
+            self._state_cond.notify_all()
 
     def cleanup(self, *, clear_secrets=False):
         self._teardown(clear_secrets=clear_secrets)
@@ -1142,13 +1397,20 @@ class RemoteChannel:
             while not self.stopped.is_set():
                 try:
                     if not self.enabled():
-                        self.status = 'disabled'
+                        with self._state_cond:
+                            if not self.draining:
+                                self.status = 'disabled'
                         self.cleanup(clear_secrets=True)
                         attempt, retry_at = 0, 0
                     elif os.name != 'nt':
                         self.status = 'unsupported'
                         self.logger.error('remote channel requires Windows; not starting SSH')
                         return
+                    elif self.draining:
+                        with self._state_cond:
+                            self.status = 'draining'
+                        self.stopped.wait(0.2)
+                        continue
                     elif not relay_provisioning_status(self.layout)['ok']:
                         # No per-customer key in the package: keep all remote
                         # state off and let the rest of the app run normally.
@@ -1189,6 +1451,8 @@ class RemoteChannel:
                         relay_port = self._choose_relay_port()
                         relay_command(self.layout, 1, relay_port=relay_port)
                         with self.lifecycle:
+                            if self.draining:
+                                continue
                             if self.service is None:
                                 service = ControlService(self.layout, self.logger)
                                 service.start()
@@ -1213,9 +1477,17 @@ class RemoteChannel:
                     self.stopped.wait(delay)
                 self.stopped.wait(1)
         finally:
+            with self._state_cond:
+                self.status = 'stopped'
+                self._state_cond.notify_all()
             self.cleanup()
 
     def stop(self):
+        with self._state_cond:
+            if not self.stopped.is_set():
+                self.draining = True
+                self.status = 'draining'
+            self._state_cond.notify_all()
         self.stopped.set()
         if self.thread:
             self.thread.join(timeout=30)
@@ -1223,3 +1495,6 @@ class RemoteChannel:
                 raise RuntimeError('remote channel is still stopping')
         # Retry resources retained after a background cleanup failure.
         self.cleanup()
+        with self._state_cond:
+            self.status = 'stopped'
+            self._state_cond.notify_all()
