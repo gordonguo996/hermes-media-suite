@@ -2580,6 +2580,41 @@ class ReplyAuthFailedBeforeSend(ReplyNotAttempted):
     """Authentication failed before any message request was issued."""
 
 
+PERMANENT_FEISHU_REJECTION_CODES = frozenset({230002, 230003, 230013})
+_PERMANENT_FEISHU_REJECTION_HINTS = (
+    "no availability",
+    "not in the chat",
+    "no permission",
+    "permission denied",
+    "user not found",
+    "chat not found",
+    "invalid receive_id",
+    "user unavailable",
+    "user unreachable",
+)
+
+
+def _feishu_rejection_is_permanent(code, detail=""):
+    try:
+        numeric = int(code)
+    except (TypeError, ValueError):
+        numeric = None
+    if numeric in PERMANENT_FEISHU_REJECTION_CODES:
+        return True
+    text = str(detail or "").lower()
+    return any(hint in text for hint in _PERMANENT_FEISHU_REJECTION_HINTS)
+
+
+class FeishuMessageRejected(RuntimeError):
+    """Feishu returned an explicit non-success response for a message send."""
+
+    def __init__(self, code, detail=""):
+        self.code = code
+        self.detail = str(detail or "")
+        self.permanent = _feishu_rejection_is_permanent(code, self.detail)
+        super().__init__("Feishu rejected message: %s" % code)
+
+
 def reply_with_deadline(chat_id, text, *, message_id=None, deadline=None,
                         single_attempt=False):
     """Run reply() under one absolute deadline.
@@ -2740,7 +2775,8 @@ def reply(chat_id, text, *, message_id=None):
             time.sleep(backoff)
             continue
         if not r.success():
-            raise RuntimeError("Feishu rejected message: %s" % r.code)
+            raise FeishuMessageRejected(
+                getattr(r, "code", None), getattr(r, "msg", ""))
         else:
             print("[reply-sent] %s %s" % (chat_id, (text or "")[:40].replace("\n", " ")), flush=True)
         return r
@@ -5800,13 +5836,14 @@ def _sched_outbox_reconcile_reason(event, now):
     return "previous_attempt_unknown"
 
 
-def _sched_outbox_deadline_reason(event, now, exc):
+def _sched_outbox_deadline_reason(event, now, exc, *, first_attempt_at=None):
     if not isinstance(exc, ReplyDeadlineExceeded):
         return None
     explicit = getattr(exc, "reconcile_reason", None)
     if explicit:
         return explicit
-    first = _sched_outbox_first_attempt_at(event)
+    first = (first_attempt_at if first_attempt_at is not None
+             else _sched_outbox_first_attempt_at(event))
     if first is None:
         return "send_deadline_exceeded"
     deadline = first + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS
@@ -5817,8 +5854,9 @@ def _sched_outbox_deadline_reason(event, now, exc):
     return "send_deadline_exceeded"
 
 
-def _sched_outbox_send_error_reason(event, now, exc):
-    reason = _sched_outbox_deadline_reason(event, now, exc)
+def _sched_outbox_send_error_reason(event, now, exc, *, first_attempt_at=None):
+    reason = _sched_outbox_deadline_reason(
+        event, now, exc, first_attempt_at=first_attempt_at)
     if reason:
         return reason
     if isinstance(exc, ReplyAuthFailedBeforeSend):
@@ -6553,6 +6591,100 @@ def _save_mt_result_state(state):
         os.close(fd)
 
 
+_FEISHU_REJECTED_CODE_RE = re.compile(r"Feishu rejected message:\s*(\d+)")
+
+
+def _mt_reply_failure_info(exc):
+    error_text = str(exc)
+    detail = str(getattr(exc, "detail", "") or "").strip()
+    if (isinstance(exc, FeishuMessageRejected)
+            and detail and detail not in error_text):
+        error_text = "%s (%s)" % (error_text, detail)
+    code = None
+    feishu_rejected = False
+    permanent = False
+    if isinstance(exc, FeishuMessageRejected):
+        code = exc.code
+        feishu_rejected = True
+        permanent = bool(exc.permanent)
+    else:
+        match = _FEISHU_REJECTED_CODE_RE.fullmatch(str(exc).strip())
+        if match:
+            code = match.group(1)
+            feishu_rejected = True
+            permanent = _feishu_rejection_is_permanent(code)
+    return {
+        "code": "" if code is None else str(code),
+        "permanent": permanent,
+        "feishu_rejected": feishu_rejected,
+        "error": error_text[:500],
+    }
+
+
+def _mt_record_undeliverable(state, command_id, customer_id, chat_id,
+                             code, error, *, source="relay", now=None):
+    command_id = str(command_id)
+    now = time.time() if now is None else now
+    retries = state.get("delivery_retries")
+    if not isinstance(retries, dict):
+        retries = None
+    previous = retries.get(command_id) if retries is not None else None
+    if not isinstance(previous, dict):
+        previous = {}
+    entry = {
+        "command_id": command_id,
+        "customer_id": str(customer_id or ""),
+        "chat_id": str(chat_id or ""),
+        "code": "" if code is None else str(code),
+        "error": str(error or "")[:500],
+        "reason": "feishu_permanent_rejection",
+        "source": str(source or "relay"),
+        "attempts": int(previous.get("attempts") or 0) + 1,
+        "recorded_at": float(now),
+    }
+    undeliverable = state.get("undeliverable")
+    if not isinstance(undeliverable, dict):
+        undeliverable = {}
+        state["undeliverable"] = undeliverable
+    undeliverable[command_id] = entry
+    if isinstance(retries, dict):
+        retries.pop(command_id, None)
+    return entry
+
+
+def _mt_record_transient_failure(state, command_id, customer_id, chat_id,
+                                 code, error, *, now=None):
+    command_id = str(command_id)
+    now = time.time() if now is None else now
+    retries = state.get("delivery_retries")
+    if not isinstance(retries, dict):
+        retries = {}
+        state["delivery_retries"] = retries
+    previous = retries.get(command_id)
+    if not isinstance(previous, dict):
+        previous = {}
+    entry = {
+        "command_id": command_id,
+        "customer_id": str(customer_id or ""),
+        "chat_id": str(chat_id or ""),
+        "code": "" if code is None else str(code),
+        "error": str(error or "")[:500],
+        "attempts": int(previous.get("attempts") or 0) + 1,
+        "first_attempt_at": float(previous.get("first_attempt_at") or now),
+        "last_attempt_at": float(now),
+    }
+    retries[command_id] = entry
+    return entry
+
+
+def _mt_clear_delivery_retry(state, command_id):
+    retries = state.get("delivery_retries")
+    if isinstance(retries, dict) and str(command_id) in retries:
+        retries.pop(str(command_id), None)
+        return True
+    return False
+
+
 def _mt_terminal(command):
     return str(command.get("status") or "") in ("done", "failed", "cancelled", "error")
 
@@ -6856,7 +6988,11 @@ def _mt_prune_result_state(state, now=None):
     results = state.get("results") or {}
     seen = state.get("seen") or {}
     for k, notice in list(outbox.items()):
-        if notice.get("status") == "sent" and float(notice.get("sent_at") or 0) < cutoff:
+        status = str(notice.get("status") or "")
+        terminal_at = (notice.get("sent_at") if status == "sent"
+                       else notice.get("failed_at") if status == "undeliverable"
+                       else None)
+        if status in ("sent", "undeliverable") and float(terminal_at or 0) < cutoff:
             cid = notice.get("command_id")
             outbox.pop(k, None)
             if cid:
@@ -6864,7 +7000,10 @@ def _mt_prune_result_state(state, now=None):
             changed = True
     for cid, rec in list(results.items()):
         if float(rec.get("recorded_at") or 0) < cutoff:
-            has_pending = any(n.get("command_id") == cid and n.get("status") != "sent" for n in outbox.values())
+            has_pending = any(
+                n.get("command_id") == cid
+                and str(n.get("status") or "") not in ("sent", "undeliverable")
+                for n in outbox.values())
             if not has_pending:
                 results.pop(cid, None)
                 changed = True
@@ -6881,13 +7020,29 @@ def _mt_notification_attempted(notice):
         return False
     if str(notice.get("status") or "") in ("sending", "uncertain", "unknown"):
         return True
+    if (notice.get("last_attempt_outcome") == "rejected_not_sent"
+            and str(notice.get("status") or "") in ("pending", "binding_changed")):
+        return False
     return _sched_outbox_attempted(notice)
+
+
+def _mt_notification_budget_started_at(notice):
+    if not isinstance(notice, dict):
+        return None
+    if notice.get("budget_reset_after_rejection"):
+        first = notice.get("first_attempt_at")
+        if first is not None:
+            try:
+                return float(first)
+            except (TypeError, ValueError):
+                pass
+    return _sched_outbox_first_attempt_at(notice)
 
 
 def _mt_notification_reconcile_reason(notice, now):
     if not _mt_notification_attempted(notice):
         return None
-    first = _sched_outbox_first_attempt_at(notice)
+    first = _mt_notification_budget_started_at(notice)
     if (first is not None
             and float(now) >= first + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS):
         return "dedup_window_expired"
@@ -6908,7 +7063,8 @@ def _mt_flush_notifications(state):
         _mt_prepare_notification(state, record)
     sent = 0
     for key, notice in state.get("notifications", {}).items():
-        if not isinstance(notice, dict) or notice.get("status") == "sent":
+        if (not isinstance(notice, dict)
+                or notice.get("status") in ("sent", "undeliverable")):
             continue
         try:
             customer = lookup_customer(notice["chat_id"]) or {}
@@ -6949,6 +7105,17 @@ def _mt_flush_notifications(state):
                 notice["status"] = "binding_changed"
                 _save_mt_result_state(state)
                 continue
+            retrying_after_rejection = (
+                notice.get("last_attempt_outcome") == "rejected_not_sent")
+            if not notice.get("first_attempt_audit_at"):
+                notice["first_attempt_audit_at"] = (
+                    notice.get("first_attempt_at") or now)
+            if retrying_after_rejection:
+                notice["first_attempt_at"] = now
+                notice["budget_reset_after_rejection"] = True
+                notice.pop("last_attempt_outcome", None)
+            elif not notice.get("first_attempt_at"):
+                notice["first_attempt_at"] = now
             notice["status"] = "sending"
             notice["attempts"] = int(notice.get("attempts") or 0) + 1
             attempt_times = notice.get("attempt_times")
@@ -6956,10 +7123,8 @@ def _mt_flush_notifications(state):
                 attempt_times = []
             attempt_times.append(now)
             notice["attempt_times"] = attempt_times
-            if not notice.get("first_attempt_at"):
-                notice["first_attempt_at"] = now
             notice["last_attempt_at"] = now
-            deadline = (float(notice["first_attempt_at"])
+            deadline = (float(_mt_notification_budget_started_at(notice))
                         + SCHED_OUTBOX_DEDUP_WINDOW_SECONDS)
             _save_mt_result_state(state)
             try:
@@ -6970,8 +7135,41 @@ def _mt_flush_notifications(state):
                     raise RuntimeError("Feishu acknowledgement missing")
             except Exception as exc:
                 failed_at = time.time()
+                info = _mt_reply_failure_info(exc)
+                if info["permanent"]:
+                    command_id = str(notice.get("command_id") or "")
+                    notice["status"] = "undeliverable"
+                    notice["failed_at"] = failed_at
+                    notice["rejected_code"] = info["code"]
+                    notice["last_error"] = type(exc).__name__
+                    notice.pop("last_attempt_outcome", None)
+                    notice.pop("reconcile_reason", None)
+                    notice.pop("needs_reconcile_at", None)
+                    notice.pop("budget_reset_after_rejection", None)
+                    if command_id:
+                        _mt_record_undeliverable(
+                            state, command_id, notice.get("customer_id"),
+                            notice.get("chat_id"), info["code"], info["error"],
+                            source="notification", now=failed_at)
+                    _save_mt_result_state(state)
+                    print("[mt-relay] notification undeliverable command=%s "
+                          "chat=%s code=%s: %s" % (
+                              command_id or "-", notice.get("chat_id"),
+                              info["code"] or "-", info["error"]), flush=True)
+                    continue
+                if info["feishu_rejected"]:
+                    notice["status"] = "pending"
+                    notice["last_attempt_outcome"] = "rejected_not_sent"
+                    notice["last_rejection_code"] = info["code"]
+                    notice["last_rejection_at"] = failed_at
+                    notice["last_error"] = type(exc).__name__
+                    notice["first_attempt_at"] = failed_at
+                    notice["budget_reset_after_rejection"] = True
+                    _save_mt_result_state(state)
+                    continue
                 reason = _sched_outbox_send_error_reason(
-                    notice, failed_at, exc)
+                    notice, failed_at, exc,
+                    first_attempt_at=_mt_notification_budget_started_at(notice))
                 if not reason:
                     reason = ("send_not_attempted"
                               if isinstance(exc, ReplyNotAttempted)
@@ -6985,6 +7183,10 @@ def _mt_flush_notifications(state):
             notice.pop("last_error", None)
             notice.pop("reconcile_reason", None)
             notice.pop("needs_reconcile_at", None)
+            notice.pop("last_attempt_outcome", None)
+            notice.pop("last_rejection_code", None)
+            notice.pop("last_rejection_at", None)
+            notice.pop("budget_reset_after_rejection", None)
             state.setdefault("seen", {})[notice["command_id"]] = time.time()
             sent += 1
             _save_mt_result_state(state)
@@ -7015,6 +7217,21 @@ def _mt_tracked_commands(customer_id, chat_id):
             ids.update(str(i["command_id"]) for i in batch.get("items") or []
                        if i.get("command_id"))
     return ids
+
+
+def _mt_pending_retry_ids(state, customer_id, chat_id):
+    retries = state.get("delivery_retries") if isinstance(state, dict) else None
+    if not isinstance(retries, dict):
+        return set()
+    cid = str(customer_id or "")
+    chat = str(chat_id or "")
+    return {
+        str(command_id)
+        for command_id, entry in retries.items()
+        if isinstance(entry, dict)
+        and str(entry.get("customer_id") or "") == cid
+        and str(entry.get("chat_id") or "") == chat
+    }
 
 
 def _mt_reply_result(chat_id, command):
@@ -7056,7 +7273,11 @@ def poll_mt_results():
     """Recover durable notifications independently of command discovery."""
     with MT_RESULT_LOCK:
         state = _mt_result_state()
-        relayed = _mt_flush_notifications(state)
+        relayed = 0
+        try:
+            relayed += _mt_flush_notifications(state)
+        except Exception as exc:
+            print("[mt-relay] notification flush failed: %s" % exc, flush=True)
         status, listing = control_request("GET", "/api/customers", timeout=15)
         if status >= 400:
             return relayed
@@ -7065,44 +7286,101 @@ def poll_mt_results():
             chat = str(customer.get("feishu_chat_id") or customer.get("chat_id") or "")
             if not cid or not chat:
                 continue
-            code, body = control_request(
-                "GET", "/api/command/list?customer_id=" + urllib.parse.quote(cid), timeout=15)
-            if code >= 400:
-                continue
-            commands = {str(c.get("command_id") or c.get("id") or ""): c
-                        for c in body.get("commands") or []}
-            # The current server ignores pagination parameters. Read tracked
-            # commands by ID so the 50-row listing cannot starve a publication.
-            for command_id in _mt_tracked_commands(cid, chat):
-                if command_id in commands or command_id in state.get("results", {}):
-                    continue
+            try:
                 code, body = control_request(
-                    "GET", "/api/command/" + urllib.parse.quote(command_id, safe=""), timeout=15)
-                if code < 400 and isinstance(body.get("command"), dict):
-                    commands[command_id] = body["command"]
-            for command_id, command in commands.items():
-                if (not command_id or command.get("customer_id") != cid
-                        or not _mt_terminal(command)):
+                    "GET", "/api/command/list?customer_id=" + urllib.parse.quote(cid), timeout=15)
+                if code >= 400:
                     continue
-                if command_id in state.get("results", {}):
-                    continue
-                if command_id in state["seen"]:
-                    continue
-                if float(command.get("created") or 0) < float(state.get("since") or 0):
-                    continue
-                result = command.get("result") or {}
-                if command.get("kind") == "publish" and (
-                        result.get("stage") == "confirm"
-                        or (command.get("payload") or {}).get("op") == "confirm"):
-                    _mt_store_result(state, chat, command)
-                else:
-                    # Preparation remains the existing workflow; a rejected
-                    # SDK reply now raises instead of being marked delivered.
-                    _mt_reply_result(chat, command)
-                    state["seen"][command_id] = time.time()
-                    _save_mt_result_state(state)
-                    relayed += 1
-        return relayed + _mt_flush_notifications(state)
+                commands = {str(c.get("command_id") or c.get("id") or ""): c
+                            for c in body.get("commands") or []}
+                # The current server ignores pagination parameters. Read tracked
+                # commands by ID so the 50-row listing cannot starve a publication.
+                try:
+                    tracked = set(_mt_tracked_commands(cid, chat))
+                except Exception as exc:
+                    print("[mt-relay] tracked commands failed customer=%s: %s" % (
+                        cid, exc), flush=True)
+                    tracked = set()
+                tracked.update(_mt_pending_retry_ids(state, cid, chat))
+                for command_id in tracked:
+                    if (command_id in commands
+                            or command_id in state.get("results", {})
+                            or command_id in state["seen"]
+                            or command_id in (state.get("undeliverable") or {})):
+                        continue
+                    try:
+                        code, body = control_request(
+                            "GET", "/api/command/" + urllib.parse.quote(command_id, safe=""),
+                            timeout=15)
+                    except Exception as exc:
+                        print("[mt-relay] command fetch failed command=%s: %s" % (
+                            command_id, exc), flush=True)
+                        continue
+                    if code < 400 and isinstance(body.get("command"), dict):
+                        fetched = body["command"]
+                        fetched_id = str(
+                            fetched.get("command_id") or fetched.get("id") or "")
+                        if not fetched_id or fetched_id == command_id:
+                            commands[command_id] = fetched
+                for command_id, command in commands.items():
+                    if (not command_id or command.get("customer_id") != cid
+                            or not _mt_terminal(command)):
+                        continue
+                    command_chat = str(
+                        command.get("chat_id") or command.get("feishu_chat_id") or "")
+                    if command_chat and command_chat != chat:
+                        continue
+                    if command_id in state.get("results", {}):
+                        continue
+                    if command_id in state["seen"]:
+                        continue
+                    if command_id in (state.get("undeliverable") or {}):
+                        continue
+                    if float(command.get("created") or 0) < float(state.get("since") or 0):
+                        continue
+                    result = command.get("result") or {}
+                    try:
+                        if command.get("kind") == "publish" and (
+                                result.get("stage") == "confirm"
+                                or (command.get("payload") or {}).get("op") == "confirm"):
+                            _mt_store_result(state, chat, command)
+                            if _mt_clear_delivery_retry(state, command_id):
+                                _save_mt_result_state(state)
+                        else:
+                            _mt_reply_result(chat, command)
+                            state["seen"][command_id] = time.time()
+                            _mt_clear_delivery_retry(state, command_id)
+                            _save_mt_result_state(state)
+                            relayed += 1
+                    except Exception as exc:
+                        info = _mt_reply_failure_info(exc)
+                        now = time.time()
+                        if info["permanent"]:
+                            _mt_record_undeliverable(
+                                state, command_id, cid, chat, info["code"],
+                                info["error"], source="command", now=now)
+                            outcome = "undeliverable"
+                        else:
+                            _mt_record_transient_failure(
+                                state, command_id, cid, chat, info["code"],
+                                info["error"], now=now)
+                            outcome = "transient-retry"
+                        try:
+                            _save_mt_result_state(state)
+                        except Exception as save_exc:
+                            print("[mt-relay] failed to persist command=%s: %s" % (
+                                command_id, save_exc), flush=True)
+                        print("[mt-relay] command=%s chat=%s %s code=%s: %s" % (
+                            command_id, chat, outcome, info["code"] or "-",
+                            info["error"]), flush=True)
+            except Exception as exc:
+                print("[mt-relay] customer=%s failed: %s" % (cid, exc), flush=True)
+                continue
+        try:
+            relayed += _mt_flush_notifications(state)
+        except Exception as exc:
+            print("[mt-relay] notification flush failed: %s" % exc, flush=True)
+        return relayed
 
 
 def start_mt_result_relay():
